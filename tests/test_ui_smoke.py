@@ -314,9 +314,14 @@ def test_node_syntax_check_src_and_dist(tmp_path: Path) -> None:
 
 
 def test_node_vm_dom_behavioral_smoke(tmp_path: Path) -> None:
-    """Execute app.js in a Node VM DOM/fetch harness covering all 4 panels, zero-biometrics, null KPIs, XSS, and policy validation."""
+    """Execute app.js in a Node VM DOM/fetch harness covering all 4 panels, strict real IDs, zero-biometrics, null/empty KPIs, XSS, concurrency, and resetEpoch races."""
     node = shutil.which("node")
     assert node is not None
+
+    parser = _StructureParser()
+    parser.feed(DIST_HTML.read_text(encoding="utf-8"))
+    html_ids_path = tmp_path / "html_ids.json"
+    html_ids_path.write_text(json.dumps(sorted(parser.ids)), encoding="utf-8")
 
     harness_js = tmp_path / "vm_smoke.js"
     harness_js.write_text(
@@ -326,6 +331,7 @@ const vm = require("vm");
 const assert = require("assert");
 
 const appCode = fs.readFileSync(process.argv[2], "utf8");
+const htmlIds = JSON.parse(fs.readFileSync(process.argv[3], "utf8"));
 
 class MockElement {
   constructor(tagName) {
@@ -403,10 +409,16 @@ class MockElement {
 }
 
 class MockDocument {
-  constructor() {
+  constructor(initialIds = []) {
     this.readyState = "complete";
     this.byId = new Map();
+    this.missingLookups = new Set();
     this.listeners = {};
+    for (const id of initialIds) {
+      const el = this.createElement("div");
+      el.id = id;
+      this.byId.set(id, el);
+    }
   }
   createElement(tag) {
     const el = new MockElement(tag);
@@ -420,9 +432,8 @@ class MockDocument {
   }
   getElementById(id) {
     if (!this.byId.has(id)) {
-      const el = this.createElement("div");
-      el.id = id;
-      this.byId.set(id, el);
+      this.missingLookups.add(id);
+      return null;
     }
     return this.byId.get(id);
   }
@@ -432,30 +443,22 @@ class MockDocument {
   }
 }
 
-const doc = new MockDocument();
-const requiredIds = [
-  "connection-banner", "health-status-badge", "stream-status-badge", "quarantine-count-badge",
-  "stream-eps-input", "btn-stream-start", "btn-stream-stop", "btn-reset",
-  "btn-scenario-1", "btn-scenario-1-followup", "btn-scenario-2", "btn-scenario-3", "btn-scenario-4", "btn-scenario-5",
-  "scenario-feedback-banner", "feed-follow-pill", "btn-resume-live", "recent-events-list",
-  "comparison-card", "comparison-empty-state", "comparison-content", "comparison-outcome-badge",
-  "lgbm-score-value", "lgbm-gauge-fill", "lgbm-naive-action", "lgbm-routing-reason",
-  "comparison-gpu-pane", "dgem-skipped-banner", "dgem-slot-q0", "dgem-slot-q1", "dgem-slot-q2", "dgem-slot-q3",
-  "comparison-policy-tags", "comparison-reasoning-summary", "comparison-latency-split",
-  "telemetry-inspector", "toggle-isolated-view", "toggle-permutations-view",
-  "inspector-empty-state", "inspector-isolated-pane", "inspector-permutations-pane",
-  "kpi-finops-scorecard", "sla-20ms-badge", "finops-gpu-saved-pct", "finops-gpu-cost-saved",
-  "finops-vip-rescued", "finops-fraud-blocked", "finops-quarantine-sub", "finops-cold-routed-pct",
-  "finops-cold-bar", "latency-waterfall", "kpi-grid",
-  "policy-editor-panel", "policy-version-badge", "policy-ttl-badge", "policy-form",
-  "policy-rule-input", "policy-action-select", "policy-submit-btn", "policy-presets",
-  "policy-error-banner", "policy-success-banner", "active-policies-list"
-];
-for (const id of requiredIds) doc.getElementById(id);
+function deferred() {
+  let resolve, reject;
+  const promise = new Promise((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+const doc = new MockDocument(htmlIds);
 
 let mockMode = "cold";
 let fetchCalls = [];
 let shouldFailFetch = false;
+let customKpisOverride = null;
+let customFetchHandler = null;
 
 const vipRescueEvent = {
   event_id: "evt_vip_4",
@@ -566,6 +569,14 @@ const policiesStore = [
   }
 ];
 
+function jsonResp(payload, status = 200) {
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    text: async () => JSON.stringify(payload),
+  };
+}
+
 const sandbox = {
   window: { location: { protocol: "http:" } },
   document: doc,
@@ -585,14 +596,13 @@ const sandbox = {
   encodeURIComponent,
   fetch: async (url, opts = {}) => {
     fetchCalls.push({ url, method: opts.method || "GET", body: opts.body });
+    if (customFetchHandler) {
+      const handled = await customFetchHandler(url, opts, jsonResp);
+      if (handled !== undefined) return handled;
+    }
     if (shouldFailFetch) {
       throw new Error("Simulated ECONNREFUSED");
     }
-    const jsonResp = (payload, status = 200) => ({
-      ok: status >= 200 && status < 300,
-      status,
-      text: async () => JSON.stringify(payload),
-    });
     if (url.endsWith("/health")) {
       return jsonResp({ status: "ok", mode: "local_harness", model_id: "nvidia/diffusiongemma-26B-A4B-it-NVFP4", policy_version: 1 });
     }
@@ -605,6 +615,9 @@ const sandbox = {
       return jsonResp({ items: [vipRescueEvent] });
     }
     if (url.endsWith("/api/kpis")) {
+      if (customKpisOverride !== null) {
+        return jsonResp(customKpisOverride);
+      }
       if (mockMode === "cold") {
         const kpis = {};
         for (let i = 1; i <= 11; i++) {
@@ -745,10 +758,180 @@ vm.runInContext(appCode, sandbox);
   await cc.deletePolicy("pol_xss");
   assert.ok(fetchCalls.some((c) => c.url.endsWith("/api/policies/pol_xss") && c.method === "DELETE"));
 
-  // 8. Disconnect error handling
+  // 8. Disconnect error handling updates banner and header badges
   shouldFailFetch = true;
   await cc.refreshAll();
   assert.strictEqual(doc.getElementById("connection-banner").hidden, false);
+  assert.strictEqual(doc.getElementById("health-status-badge").textContent, "DISCONNECTED");
+  assert.strictEqual(doc.getElementById("stream-status-badge").textContent, "RECONNECTING");
+  shouldFailFetch = false;
+
+  // 9. Regression A: Concurrent HTTP 500 on /api/kpis not clobbered by delayed 200 /health
+  const healthGate = deferred();
+  customFetchHandler = async (url) => {
+    if (url.endsWith("/api/kpis")) {
+      return jsonResp({ detail: "KPI store error" }, 500);
+    }
+    if (url.endsWith("/health")) {
+      await healthGate.promise;
+      return jsonResp({ status: "ok", mode: "local_harness", model_id: "DiffusionGemma", policy_version: 1 });
+    }
+    return undefined;
+  };
+  const refreshWith500 = cc.refreshAll();
+  await new Promise((r) => setImmediate(r));
+  healthGate.resolve();
+  await refreshWith500;
+  customFetchHandler = null;
+  assert.ok(cc.state.connectionError && cc.state.connectionError.includes("500") && cc.state.connectionError.includes("/api/kpis"));
+  assert.strictEqual(doc.getElementById("connection-banner").hidden, false);
+  assert.ok(doc.getElementById("connection-banner").textContent.includes("500"));
+  assert.strictEqual(doc.getElementById("health-status-badge").textContent, "DISCONNECTED");
+
+  await cc.refreshAll();
+  assert.strictEqual(cc.state.connectionError, null);
+  assert.strictEqual(doc.getElementById("connection-banner").hidden, true);
+  assert.ok(doc.getElementById("health-status-badge").textContent.startsWith("ONLINE"));
+
+  // 10. Regression B: resetAll() clears state.kpiSnapshot even if post-reset refresh fails
+  mockMode = "vip";
+  await cc.refreshAll();
+  assert.strictEqual(doc.getElementById("finops-vip-rescued").textContent, "$640.00");
+  customFetchHandler = async (url, opts) => {
+    if (url.endsWith("/api/reset") && opts.method === "POST") {
+      mockMode = "cold";
+      return jsonResp({ reset: true });
+    }
+    if (url.endsWith("/api/kpis")) {
+      return jsonResp({ detail: "Post-reset unavailable" }, 500);
+    }
+    return undefined;
+  };
+  await cc.resetAll();
+  customFetchHandler = null;
+  assert.strictEqual(cc.state.kpiSnapshot, null);
+  assert.strictEqual(doc.getElementById("finops-vip-rescued").textContent, "--");
+  assert.strictEqual(doc.getElementById("finops-gpu-saved-pct").textContent, "--");
+  assert.ok(doc.getElementById("kpi-card-1").textContent.includes("N/A") && doc.getElementById("kpi-card-1").textContent.includes("--"));
+  assert.strictEqual(doc.getElementById("connection-banner").hidden, false);
+  await cc.refreshAll();
+
+  // 11. Regression C: triggerScenario() resetEpoch race (resolve & reject) + policySubmitting balance
+  let scenarioGate = deferred();
+  customFetchHandler = async (url, opts) => {
+    if (url.includes("/api/scenarios/4/trigger") && opts.method === "POST") {
+      return scenarioGate.promise;
+    }
+    if (url.endsWith("/api/reset") && opts.method === "POST") {
+      mockMode = "cold";
+      return jsonResp({ reset: true });
+    }
+    return undefined;
+  };
+  const pScenarioResolve = cc.triggerScenario(4, false);
+  await cc.resetAll();
+  scenarioGate.resolve(jsonResp({ scenario_id: 4, events_processed: 4, decisions: [vipRescueEvent], summary: "VIP burst rescued" }));
+  await pScenarioResolve;
+  assert.strictEqual(cc.state.lastScenarioFeedback, null);
+  assert.strictEqual(doc.getElementById("scenario-feedback-banner").hidden, true);
+  assert.strictEqual(cc.state.selectedEventId, null);
+  assert.strictEqual(cc.state.recentEvents.length, 0);
+  assert.strictEqual(cc.state.activeScenarioRequests, 0);
+
+  scenarioGate = deferred();
+  const pScenarioReject = cc.triggerScenario(4, false);
+  await cc.resetAll();
+  scenarioGate.reject(new Error("Scenario boom"));
+  await pScenarioReject;
+  customFetchHandler = null;
+  assert.strictEqual(cc.state.lastScenarioFeedback, null);
+  assert.strictEqual(doc.getElementById("scenario-feedback-banner").hidden, true);
+  assert.strictEqual(cc.state.connectionError, null);
+  assert.strictEqual(cc.state.activeScenarioRequests, 0);
+
+  // Sibling action race: policySubmitting unlocked on resetAll without stale leak
+  const policyGate = deferred();
+  customFetchHandler = async (url, opts) => {
+    if (url.endsWith("/api/policies") && opts.method === "POST") {
+      return policyGate.promise;
+    }
+    return undefined;
+  };
+  doc.getElementById("policy-rule-input").value = "Block concurrent stale policy test";
+  const pPolicy = cc.handlePolicySubmit({ preventDefault() {} });
+  assert.strictEqual(cc.state.policySubmitting, true);
+  await cc.resetAll();
+  assert.strictEqual(cc.state.policySubmitting, false);
+  policyGate.resolve(jsonResp({ version: 9, propagation_ttl_ms: 0.25 }, 201));
+  await pPolicy;
+  customFetchHandler = null;
+  assert.strictEqual(cc.state.policySuccessMsg, null);
+
+  // 12. Regression D: sample_count === undefined in #latency-waterfall vs #kpi-card-3 / #sla-20ms-badge
+  customKpisOverride = {
+    kpis: {
+      "1": { kpi_id: 1, value: 0.95, secondary_value: 1.80, unit: "ms", passing: true },
+      "2": { kpi_id: 2, value: 12.10, secondary_value: 16.40, unit: "ms", passing: true },
+      "3": { kpi_id: 3, value: 7.20, secondary_value: 21.50, unit: "ms", passing: false },
+    },
+    finops: { gpu_cost_saved_usd: 1.0, gpu_saved_pct: 82.0, vip_revenue_rescued_usd: 0, fraud_blocked_usd: 0, cold_routed_pct: 90.0 },
+    total_events: 5, cpu_events: 4, gpu_events: 1, quarantine_hits: 0,
+  };
+  await cc.refreshAll();
+  assert.ok(doc.getElementById("sla-20ms-badge").textContent.includes("SLA BREACH"));
+  assert.ok(doc.getElementById("kpi-card-3").textContent.includes("FAIL"));
+  const wfText = doc.getElementById("latency-waterfall").textContent;
+  assert.ok(wfText.includes("p50 0.95 ms / p99 1.80 ms"));
+  assert.ok(wfText.includes("p50 12.10 ms / p99 16.40 ms"));
+  assert.ok(wfText.includes("p95 7.20 ms / p99 21.50 ms"));
+  assert.ok(!wfText.includes("-- / --"));
+
+  customKpisOverride = {
+    kpis: {
+      "1": { kpi_id: 1, value: 0, secondary_value: 0, unit: "ms", passing: true, sample_count: 0 },
+      "2": { kpi_id: 2, value: 0, secondary_value: 0, unit: "ms", passing: true, sample_count: 0 },
+      "3": { kpi_id: 3, value: 0, secondary_value: 0, unit: "ms", passing: true, sample_count: 0 },
+    },
+    finops: { gpu_cost_saved_usd: 0, gpu_saved_pct: 0, vip_revenue_rescued_usd: 0, fraud_blocked_usd: 0, cold_routed_pct: 0 },
+    total_events: 0, cpu_events: 0, gpu_events: 0, quarantine_hits: 0,
+  };
+  await cc.refreshAll();
+  assert.ok(doc.getElementById("latency-waterfall").textContent.includes("-- / --"));
+  assert.ok(doc.getElementById("sla-20ms-badge").textContent.includes("AWAITING EVENTS"));
+  assert.ok(doc.getElementById("kpi-card-1").textContent.includes("N/A"));
+
+  // 13. Regression E: Empty string "" / whitespace "   " KPI values render "N/A" and "--"
+  customKpisOverride = {
+    kpis: {
+      "1": { kpi_id: 1, value: "", secondary_value: "", unit: "ms", passing: true, sample_count: 3 },
+      "4": { kpi_id: 4, value: "", unit: "ms", passing: true, sample_count: 1 },
+      "5": { kpi_id: 5, value: "   ", unit: "%", passing: true, sample_count: 3 },
+    },
+    finops: { gpu_cost_saved_usd: 0, gpu_saved_pct: 0, vip_revenue_rescued_usd: 0, fraud_blocked_usd: 0, cold_routed_pct: 0 },
+    total_events: 3, cpu_events: 2, gpu_events: 1, quarantine_hits: 0,
+  };
+  await cc.refreshAll();
+  customKpisOverride = null;
+  for (const cardId of ["kpi-card-1", "kpi-card-4", "kpi-card-5"]) {
+    const txt = doc.getElementById(cardId).textContent;
+    assert.ok(txt.includes("N/A") && txt.includes("--"), `${cardId} must render N/A and --, got ${txt}`);
+    assert.ok(!txt.includes("0.00 ms") && !txt.includes("0.0%") && !txt.includes("PASS"), `${cardId} coerced empty string: ${txt}`);
+  }
+  assert.strictEqual(
+    cc.formatKpiValue({ value: 1.0, secondary_value: "", sample_count: 3 }, cc.KPI_CATALOG[0]).secondary,
+    ""
+  );
+  assert.ok(
+    cc.classifyComparisonOutcome({
+      cpu_offloaded: false,
+      quarantine_hit: false,
+      decision_slots: { q1: "BLOCK_AND_LOCK" },
+      canonical_payload: { in_worker_lgbm_triage: { p_fraud_score: "" } },
+    }).naiveActionText.includes("--")
+  );
+
+  // Strict real-HTML-ID invariant: zero missing DOM ID lookups
+  assert.deepStrictEqual([...doc.missingLookups], [], "Unexpected missing DOM ID lookups");
   console.log("NODE_VM_SMOKE_OK");
 })().catch((err) => {
   console.error(err);
@@ -759,7 +942,7 @@ vm.runInContext(appCode, sandbox);
     )
 
     proc = subprocess.run(
-        [node, str(harness_js), str(SRC_JS)],
+        [node, str(harness_js), str(SRC_JS), str(html_ids_path)],
         capture_output=True,
         text=True,
         check=False,

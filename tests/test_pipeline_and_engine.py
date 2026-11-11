@@ -40,6 +40,7 @@ from fraud_platform.schemas import (
     BehavioralBiometrics,
     CanonicalFraudPayload,
     ColdStartTelemetry,
+    DecisionSlots,
     DeviceFingerprint,
     EventType,
     FingerprintConsistency,
@@ -1071,14 +1072,21 @@ def test_beam_direct_runner_end_to_end_and_empty_file(tmp_path: Path) -> None:
     )
 
     assert summary["decisions_count"] == 13
-    decisions_file = out_dir / "decisions.jsonl"
-    assert decisions_file.exists()
+    assert summary["sinks_dir"] is None
+    out_files = sorted(p.name for p in out_dir.rglob("*") if p.is_file())
+    assert out_files == ["decisions.jsonl"]
 
-    parsed_decisions = [
-        ScoredDecisionEvent.model_validate_json(line)
-        for line in decisions_file.read_text(encoding="utf-8").splitlines()
-        if line.strip()
-    ]
+    decisions_file = out_dir / "decisions.jsonl"
+    raw_lines = [ln for ln in decisions_file.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    assert len(raw_lines) == 13
+    for ln in raw_lines:
+        raw_obj = json.loads(ln)
+        perms_obj = raw_obj["canonical_payload"]["dataflow_5m_window_permutations"]
+        assert "device_id#user_id_distinct_count" in perms_obj
+        assert "card_bin#device_id_distinct_count" in perms_obj
+        assert "geo_asn#device_id_hops" in perms_obj
+
+    parsed_decisions = [ScoredDecisionEvent.model_validate_json(line) for line in raw_lines]
     by_id = {d.event_id: d for d in parsed_decisions}
 
     assert by_id["beam_s2"].decision_slots.q2 == TaxonomyCode.FIRST_TIMER_STEALTH_BOT
@@ -1093,15 +1101,42 @@ def test_beam_direct_runner_end_to_end_and_empty_file(tmp_path: Path) -> None:
     assert by_id["beam_bot_7"].cpu_offloaded is True
     assert by_id["beam_bot_7"].decision_slots.q1 == InlineAction.BLOCK_AND_LOCK
 
-    # Verify all 3 q3 sink files, dead_letter, and quarantine feedback store
-    assert (out_dir / "hot_graph_quarantine.jsonl").exists()
-    assert (out_dir / "hot_graph_watch.jsonl").exists()
-    assert (out_dir / "cold_dispute_archive.jsonl").exists()
-    assert (out_dir / "dead_letter.jsonl").exists()
-    assert len((out_dir / "dead_letter.jsonl").read_text(encoding="utf-8").splitlines()) == 1
+    # Store feedback updates even without --sinks_dir
     assert q_store.is_quarantined("dev_beam_stealth") is not None
     assert q_store.is_quarantined("dev_beam_bot_ring") is not None
     assert q_store.is_watched("dev_beam_watch") is not None
+
+    # Dual-dir run with explicit --sinks_dir writes sinks outside --output_dir
+    out_dir_dual = tmp_path / "out_beam_dual"
+    sinks_dir = tmp_path / "sinks_beam_dual"
+    q_store_dual = HotGraphQuarantineStore()
+    summary_dual = run_pipeline(
+        [
+            "--runner=DirectRunner",
+            f"--input_file={input_file}",
+            f"--output_dir={out_dir_dual}",
+            f"--sinks_dir={sinks_dir}",
+            "--region=us-central1",
+            "--use_public_ips=false",
+        ],
+        quarantine_store=q_store_dual,
+    )
+    assert summary_dual["decisions_count"] == 13
+    assert summary_dual["sinks_dir"] == str(sinks_dir)
+    assert sorted(p.name for p in out_dir_dual.rglob("*") if p.is_file()) == ["decisions.jsonl"]
+
+    hq_file = sinks_dir / "hot_graph_quarantine.jsonl"
+    hw_file = sinks_dir / "hot_graph_watch.jsonl"
+    ca_file = sinks_dir / "cold_dispute_archive.jsonl"
+    dl_file = sinks_dir / "dead_letter.jsonl"
+    assert hq_file.exists() and hw_file.exists() and ca_file.exists() and dl_file.exists()
+    dl_lines = [ln for ln in dl_file.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    assert len(dl_lines) == 1
+    sink_total = sum(
+        len([ln for ln in f.read_text(encoding="utf-8").splitlines() if ln.strip()])
+        for f in (hq_file, hw_file, ca_file)
+    )
+    assert sink_total == 13
 
     # Empty 0-byte NDJSON file should exit cleanly with 0 decisions
     empty_in = tmp_path / "empty.jsonl"
@@ -1117,3 +1152,693 @@ def test_beam_direct_runner_end_to_end_and_empty_file(tmp_path: Path) -> None:
         ]
     )
     assert empty_summary["decisions_count"] == 0
+
+
+def test_quarantine_entry_device_id_computed_field_and_dedup() -> None:
+    store = HotGraphQuarantineStore()
+    store.quarantine("dev_dup_1", reason="first", linked_user_ids=["u_linked_1"])
+    store.quarantine("dev_dup_1", reason="second")
+
+    entries = store.list_entries()
+    matching_dev = [e for e in entries if getattr(e, "device_id", None) == "dev_dup_1"]
+    assert len(matching_dev) == 1
+    assert matching_dev[0].model_dump(mode="json")["device_id"] == "dev_dup_1"
+    user_entries = [e for e in entries if e.entity_type == "user"]
+    assert len(user_entries) == 1
+    assert user_entries[0].device_id is None
+
+
+def test_linked_user_quarantine_t1_f05_04_and_ato_victim_protection() -> None:
+    # 1. Stealth bot quarantines linked user_id across devices (T1-F05-04)
+    eng = DiffusionGemmaEngine()
+    d1 = eng.score_event(
+        _raw_event(
+            event_id="f05_04_a",
+            device_id="dev_f05_04_a",
+            user_id="user_f05_04_ring",
+            account_age_days=1,
+            amount_usd=120.0,
+            category="ELECTRONICS",
+            claimed_os_browser="iOS 18.1 / Safari Mobile",
+            webgl_gpu_renderer="Google SwiftShader (Linux Server)",
+            screen_resolution="800x600",
+            fingerprint_consistency=FingerprintConsistency.CONTRADICTION,
+            ip_type=IpType.DATACENTER_ASN,
+            isp_name="DigitalOcean",
+            asn="AS14061",
+            vpn_or_datacenter_asn=True,
+            form_fill_duration_ms=110,
+            mouse_movement_entropy=0.0,
+            scroll_count=0,
+            typing_cadence_wpm=0.0,
+        )
+    )
+    assert d1.decision_slots.q2 == TaxonomyCode.FIRST_TIMER_STEALTH_BOT
+    assert d1.decision_slots.q3 == StorageRouting.HOT_GRAPH_QUARANTINE
+
+    d2 = eng.score_event(
+        _raw_event(
+            event_id="f05_04_b",
+            ts_ms=d1.timestamp_epoch_ms + 15_000,
+            device_id="dev_f05_04_b",
+            user_id="user_f05_04_ring",
+            amount_usd=45.0,
+            category="RETAIL",
+        )
+    )
+    assert d2.quarantine_hit is True
+    assert d2.cpu_offloaded is True
+    assert d2.decision_slots.q1 == InlineAction.BLOCK_AND_LOCK
+
+    # 2. ATO kill-chain blocks compromised device (Attempt #6) without locking out victim user_771
+    eng_s1 = DiffusionGemmaEngine()
+    eng_s1.session_window.seed_device_history("dev_99482_x", 10)
+    t0 = 1_762_848_000_000
+    s1_events = [
+        _raw_event(
+            event_id="s1_v1", ts_ms=t0, device_id="dev_99482_x",
+            event_type=EventType.LOGIN_FAIL, user_id="user_104",
+            ip_type=IpType.RESIDENTIAL_ISP_ROTATING_PROXY, city="Miami", isp_name="Comcast Residential",
+        ),
+        _raw_event(
+            event_id="s1_v2", ts_ms=t0 + 40_000, device_id="dev_99482_x",
+            event_type=EventType.LOGIN_OK, user_id="user_289",
+            ip_type=IpType.RESIDENTIAL_ISP_ROTATING_PROXY, city="Dallas", isp_name="ATT Residential",
+        ),
+        _raw_event(
+            event_id="s1_v3", ts_ms=t0 + 90_000, device_id="dev_99482_x",
+            event_type=EventType.CVV_FAIL, user_id="user_289", card_bin="453201", cvv_match=False,
+            ip_type=IpType.RESIDENTIAL_ISP_ROTATING_PROXY, city="Dallas", isp_name="ATT Residential",
+        ),
+        _raw_event(
+            event_id="s1_v4", ts_ms=t0 + 150_000, device_id="dev_99482_x",
+            event_type=EventType.EMAIL_CHANGE, user_id="user_771", account_age_days=1460, is_vip=True,
+            ip_type=IpType.RESIDENTIAL_ISP_ROTATING_PROXY, city="Chicago", isp_name="Verizon Residential",
+        ),
+        _raw_event(
+            event_id="s1_v5", ts_ms=t0 + 168_000, device_id="dev_99482_x",
+            event_type=EventType.CHECKOUT, user_id="user_771", account_age_days=1460, is_vip=True,
+            amount_usd=185.0, category="DIGITAL_GIFT_CARD", card_bin="414720",
+            ip_type=IpType.RESIDENTIAL_ISP_ROTATING_PROXY, city="Chicago", isp_name="Verizon Residential",
+            form_fill_duration_ms=1850, mouse_movement_entropy=0.21,
+            cc_field_input_method="COPY_PASTE_DETECTED", paste_detected_on_cc=True,
+        ),
+    ]
+    for ev in s1_events:
+        eng_s1.score_event(ev)
+
+    d_attempt6 = eng_s1.score_event(
+        _raw_event(
+            event_id="s1_v6", ts_ms=t0 + 178_000, device_id="dev_99482_x",
+            user_id="user_771", amount_usd=20.0, category="RETAIL",
+        )
+    )
+    assert d_attempt6.quarantine_hit is True
+    assert d_attempt6.decision_slots.q1 == InlineAction.BLOCK_AND_LOCK
+
+    eng_s1.session_window.seed_device_history("dev_victim_home_771", 20)
+    d_victim_home = eng_s1.score_event(
+        _raw_event(
+            event_id="s1_home_771", ts_ms=t0 + 200_000, device_id="dev_victim_home_771",
+            user_id="user_771", account_age_days=1460, is_vip=True, amount_usd=45.0, category="RETAIL",
+        )
+    )
+    assert d_victim_home.quarantine_hit is False
+    assert d_victim_home.decision_slots.q1 == InlineAction.APPROVE
+
+
+def test_policy_engine_whitelist_str_list_precedence_and_sync_rollback(tmp_path: Path) -> None:
+    pe = ZeroDayPolicyEngine()
+
+    # Valid NL directives, plurals, units, and word-boundary safety ("Block form fill...")
+    p_purch = pe.add_policy("Block all DIGITAL_GIFT_CARD purchases over $100")
+    assert p_purch.action == InlineAction.BLOCK_AND_LOCK
+    assert pe.evaluate(_canonical_payload(category="DIGITAL_GIFT_CARD", amount_usd=120.0)) is not None
+
+    p_flag = pe.add_policy("Flag DIGITAL_GIFT_CARD over $500")
+    assert p_flag.action == InlineAction.MANUAL_REVIEW
+
+    pe.clear_policies()
+    p_ff = pe.add_policy("Block form fill under 250 milliseconds")
+    assert p_ff.action == InlineAction.BLOCK_AND_LOCK
+    assert pe.evaluate(_canonical_payload(form_fill_ms=150)) is not None
+    assert pe.evaluate(_canonical_payload(form_fill_ms=500)) is None
+
+    # Unknown identifiers & stray syntax MUST be rejected (zero silent widening)
+    for bad in (
+        "Block DIGITAL_GIFT_CARD over $50 from Nigeria",
+        "Block cryptocurrency purchases over $50",
+        "Block DIGITAL_GIFT_CARD; drop table users",
+        "Block DIGITAL_GIFT_CARD eval",
+        "Block when velocity is over 3",
+    ):
+        with pytest.raises(ValueError):
+            pe.add_policy(bad)
+
+    # str_list icontains & startswith
+    pe.clear_policies()
+    pe.add_policy("Block when geo_asn#device_id_hops icontains AS14061")
+    assert pe.evaluate(_canonical_payload(geo_hops=["Dallas/AS14061"])) is not None
+    assert pe.evaluate(_canonical_payload(geo_hops=["Chicago/Comcast"])) is None
+
+    pe.clear_policies()
+    pe.add_policy("Block when geo_asn#device_id_hops starts with Dallas")
+    assert pe.evaluate(_canonical_payload(geo_hops=["Dallas/AS14061"])) is not None
+    assert pe.evaluate(_canonical_payload(geo_hops=["Chicago/Dallas"])) is None
+
+    # Explicit AND > OR precedence even when OR operands share a field
+    pe.clear_policies()
+    pe.add_policy("Block amount_usd < 10 OR amount_usd > 500 AND category == ELECTRONICS")
+    assert pe.evaluate(_canonical_payload(amount_usd=5.0, category="RETAIL")) is not None
+    assert pe.evaluate(_canonical_payload(amount_usd=600.0, category="RETAIL")) is None
+    assert pe.evaluate(_canonical_payload(amount_usd=600.0, category="ELECTRONICS")) is not None
+
+    pe.clear_policies()
+    pe.add_policy("Block NOT amount_usd < 10 OR amount_usd > 500")
+    assert pe.evaluate(_canonical_payload(amount_usd=5.0)) is None
+    assert pe.evaluate(_canonical_payload(amount_usd=50.0)) is not None
+
+    # Sync rollback on OSError, immutable disk/RAM TTL match, and cross-instance version monotonicity
+    sync_path = tmp_path / "sync_policies.json"
+    eng_a = ZeroDayPolicyEngine(policy_sync_path=sync_path)
+    eng_b = ZeroDayPolicyEngine(policy_sync_path=sync_path)
+    pol_a = eng_a.add_policy("Block DIGITAL_GIFT_CARD over $100")
+    disk_data = json.loads(sync_path.read_text(encoding="utf-8"))
+    assert disk_data["policies"][0]["policy"]["propagation_ttl_ms"] == pol_a.propagation_ttl_ms
+
+    # eng_b has not polled yet, but add_policy refreshes first so version advances cleanly to 2
+    pol_b = eng_b.add_policy("Flag RETAIL over $900")
+    assert pol_b.version == 2
+    assert eng_a.maybe_refresh(force=True) is True
+    assert eng_a.version == 2
+    assert len(eng_a.list_policies()) == 2
+
+    # Force OSError on sync write -> clean rollback in memory
+    blocker = tmp_path / "not_a_dir"
+    blocker.write_text("x", encoding="utf-8")
+    eng_a._sync_path = blocker / "nested.json"
+    prev_version = eng_a.version
+    with pytest.raises(OSError):
+        eng_a.add_policy("Block RETAIL over $999")
+    assert eng_a.version == prev_version
+    assert len(eng_a.list_policies()) == 2
+
+
+def test_beam_policy_rules_file_and_pre_checkout_watch_parity(tmp_path: Path) -> None:
+    t0 = 1_762_848_000_000
+    rules_file = tmp_path / "rules.json"
+    rules_file.write_text(
+        json.dumps([{"rule_text": "Block all DIGITAL_GIFT_CARD purchases over $50", "action": "BLOCK_AND_LOCK"}]),
+        encoding="utf-8",
+    )
+
+    events = [
+        _raw_event(
+            event_id="pol_gift_1",
+            ts_ms=t0,
+            device_id="dev_beam_pol",
+            amount_usd=120.0,
+            category="DIGITAL_GIFT_CARD",
+        ),
+        _raw_event(
+            event_id="pol_gift_2",
+            ts_ms=t0 + 1000,
+            device_id="dev_beam_pol",
+            amount_usd=130.0,
+            category="DIGITAL_GIFT_CARD",
+        ),
+        # Pre-checkout Scenario 1 sequence -> LOGIN_FAIL..EMAIL_CHANGE must stay HOT_GRAPH_WATCH
+        _raw_event(
+            event_id="s1_p1", ts_ms=t0, device_id="dev_beam_s1",
+            event_type=EventType.LOGIN_FAIL, user_id="user_104",
+            ip_type=IpType.RESIDENTIAL_ISP_ROTATING_PROXY, city="Miami", isp_name="Comcast Residential",
+        ),
+        _raw_event(
+            event_id="s1_p2", ts_ms=t0 + 40_000, device_id="dev_beam_s1",
+            event_type=EventType.LOGIN_OK, user_id="user_289",
+            ip_type=IpType.RESIDENTIAL_ISP_ROTATING_PROXY, city="Dallas", isp_name="ATT Residential",
+        ),
+        _raw_event(
+            event_id="s1_p3", ts_ms=t0 + 90_000, device_id="dev_beam_s1",
+            event_type=EventType.CVV_FAIL, user_id="user_289", card_bin="453201", cvv_match=False,
+            ip_type=IpType.RESIDENTIAL_ISP_ROTATING_PROXY, city="Dallas", isp_name="ATT Residential",
+        ),
+        _raw_event(
+            event_id="s1_p4", ts_ms=t0 + 150_000, device_id="dev_beam_s1",
+            event_type=EventType.EMAIL_CHANGE, user_id="user_771", account_age_days=1460, is_vip=True,
+            ip_type=IpType.RESIDENTIAL_ISP_ROTATING_PROXY, city="Chicago", isp_name="Verizon Residential",
+        ),
+        _raw_event(
+            event_id="s1_p5", ts_ms=t0 + 168_000, device_id="dev_beam_s1",
+            event_type=EventType.CHECKOUT, user_id="user_771", account_age_days=1460, is_vip=True,
+            amount_usd=185.0, category="RETAIL", card_bin="414720",
+            ip_type=IpType.RESIDENTIAL_ISP_ROTATING_PROXY, city="Chicago", isp_name="Verizon Residential",
+            form_fill_duration_ms=1850, mouse_movement_entropy=0.21,
+            cc_field_input_method="COPY_PASTE_DETECTED", paste_detected_on_cc=True,
+        ),
+    ]
+    inp = tmp_path / "beam_pol_s1.jsonl"
+    inp.write_text("\n".join(e.model_dump_json() for e in events) + "\n", encoding="utf-8")
+    out = tmp_path / "out_pol"
+    q_store = HotGraphQuarantineStore()
+
+    summary = run_pipeline(
+        [
+            "--runner=DirectRunner",
+            f"--input_file={inp}",
+            f"--output_dir={out}",
+            f"--policy_rules_file={rules_file}",
+            "--region=us-central1",
+            "--use_public_ips=false",
+        ],
+        quarantine_store=q_store,
+    )
+    assert summary["decisions_count"] == 7
+    rows = [json.loads(ln) for ln in (out / "decisions.jsonl").read_text(encoding="utf-8").splitlines() if ln.strip()]
+    by_id = {r["event_id"]: r for r in rows}
+
+    assert all(r["policy_version_applied"] >= 1 for r in rows)
+    assert by_id["pol_gift_1"]["decision_slots"]["q1"] == InlineAction.BLOCK_AND_LOCK.value
+    assert by_id["pol_gift_1"]["matched_policy_ids"]
+
+    for eid in ("s1_p1", "s1_p2", "s1_p3", "s1_p4"):
+        assert by_id[eid]["decision_slots"]["q3"] == StorageRouting.HOT_GRAPH_WATCH.value
+        assert by_id[eid]["decision_slots"]["q1"] in {
+            InlineAction.MANUAL_REVIEW.value,
+            InlineAction.STEP_UP_3DS_BIO.value,
+        }
+    assert by_id["s1_p5"]["decision_slots"]["q3"] == StorageRouting.HOT_GRAPH_QUARANTINE.value
+    assert by_id["s1_p5"]["decision_slots"]["q1"] == InlineAction.BLOCK_AND_LOCK.value
+
+    # ATO victim user_771 is NOT quarantined across devices, while dev_beam_s1 IS quarantined
+    assert q_store.is_quarantined("dev_beam_s1") is not None
+    assert q_store.is_quarantined("dev_clean_home_771", user_id="user_771") is None
+
+    # Follow-up run on quarantined device verifies Stage 0 QuarantinePreCheckDoFn reads live policy version & by_alias=True
+    followup_in = tmp_path / "followup.jsonl"
+    followup_in.write_text(
+        _raw_event(
+            event_id="s1_followup",
+            ts_ms=t0 + 200_000,
+            device_id="dev_beam_s1",
+            user_id="user_771",
+            amount_usd=15.0,
+            category="RETAIL",
+        ).model_dump_json()
+        + "\n",
+        encoding="utf-8",
+    )
+    followup_out = tmp_path / "out_followup"
+    run_pipeline(
+        [
+            "--runner=DirectRunner",
+            f"--input_file={followup_in}",
+            f"--output_dir={followup_out}",
+            f"--policy_rules_file={rules_file}",
+            "--region=us-central1",
+            "--use_public_ips=false",
+        ],
+        quarantine_store=q_store,
+    )
+    f_rows = [json.loads(ln) for ln in (followup_out / "decisions.jsonl").read_text(encoding="utf-8").splitlines() if ln.strip()]
+    assert len(f_rows) == 1
+    assert f_rows[0]["quarantine_hit"] is True
+    assert f_rows[0]["policy_version_applied"] >= 1
+    assert "device_id#user_id_distinct_count" in f_rows[0]["canonical_payload"]["dataflow_5m_window_permutations"]
+
+
+def _mp_policy_sync_worker(sync_str: str, idx: int) -> None:
+    """Top-level spawnable worker for cross-process symlink policy_sync_path test."""
+    eng = ZeroDayPolicyEngine(policy_sync_path=sync_str)
+    for j in range(5):
+        eng.add_policy(f"Block RETAIL over ${100 + idx * 100 + j}")
+        _ = eng.list_policies()
+
+
+def test_policy_engine_rejects_non_finite_literals_and_session_window_inf_guard() -> None:
+    from backend.session_window import format_sequence_token
+
+    pe = ZeroDayPolicyEngine()
+    non_finite_rules = [
+        "Block when amount_usd > NaN",
+        "Block when amount_usd > nan",
+        "Block when amount_usd > inf",
+        "Block when amount_usd < inf",
+        "Block when amount_usd > -inf",
+        "Block when p_fraud_score >= NaN",
+        "Block when p_fraud_score <= Infinity",
+        "Block when mouse_movement_entropy > nan",
+        "Block when amount_usd in [NaN, 100]",
+        "Block when amount_usd not in [inf, -inf]",
+        "Block when form_fill_duration_ms < inf",
+        "Block when form_fill_duration_ms in [100, inf]",
+        "Block when geo_asn#device_id_hops > inf",
+        "Block when geo_asn#device_id_hops in [NaN, 2]",
+        "Block when amount_usd > 'inf'",
+        "Block when amount_usd > '+inf'",
+        "Block when amount_usd > '-Infinity'",
+        "Block when amount_usd > 'NaN%'",
+        "Block when amount_usd > 'infms'",
+        "Block when amount_usd > 'infs'",
+        "Block when amount_usd > '1e307s'",
+        "Block when form_fill_duration_ms < '1e307s'",
+        "Block when amount_usd < " + "9" * 400,
+        "Block when form_fill_duration_ms < " + "9" * 400,
+        "Block orders under $" + "9" * 400,
+        "Block orders over $" + "9" * 400,
+        "Block between $10 and $" + "9" * 400,
+        "Block form fill under " + "9" * 400 + " ms",
+        "Block form fill under " + "9" * 307 + " s",
+    ]
+    for bad in non_finite_rules:
+        with pytest.raises(ValueError):
+            pe.add_policy(bad)
+    assert pe.version == 0
+    assert pe.list_policies() == []
+
+    # Finite str_list `in` coerces to int lengths matching ConditionLeaf.matches
+    pe.add_policy("Block when geo_asn#device_id_hops in [1, 2]")
+    assert pe.evaluate(_canonical_payload(geo_hops=["Miami/Comcast", "Dallas/ATT"])) is not None
+    assert pe.evaluate(_canonical_payload(geo_hops=["A/1", "B/2", "C/3"])) is None
+
+    # session_window non-finite guard prevents OverflowError / ValueError
+    rec_nan = WindowEventRecord(1_762_848_000_000, "e_nan", "CHECKOUT", "u", "414720", True, float("nan"), "A/B", 1)
+    assert format_sequence_token(rec_nan, None) == "CHECKOUT($nan)"
+
+    ev_inf_base = _raw_event(event_id="evt_inf_amt", device_id="dev_inf_amt", amount_usd=100.0)
+    ev_inf = ev_inf_base.model_copy(
+        update={"transaction": ev_inf_base.transaction.model_copy(update={"amount_usd": float("inf")})}
+    )
+    scored = DiffusionGemmaEngine().score_event(ev_inf)
+    assert "CHECKOUT($inf)" in scored.canonical_payload.dataflow_5m_window_permutations.session_event_sequence
+
+
+def test_policy_engine_multi_instance_barrier_and_multiprocess_symlink_sync(tmp_path: Path) -> None:
+    import multiprocessing as mp
+
+    # 50-trial concurrent two-engine barrier stress test
+    for trial in range(50):
+        sync = tmp_path / f"trial_{trial}" / "race_sync.json"
+        eng_a = ZeroDayPolicyEngine(policy_sync_path=sync)
+        eng_b = ZeroDayPolicyEngine(policy_sync_path=sync)
+        barrier = threading.Barrier(2)
+        t1 = threading.Thread(
+            target=lambda: (barrier.wait(), eng_a.add_policy("Block DIGITAL_GIFT_CARD over $100"))
+        )
+        t2 = threading.Thread(
+            target=lambda: (barrier.wait(), eng_b.add_policy("Flag RETAIL over $200"))
+        )
+        t1.start()
+        t2.start()
+        t1.join(timeout=10)
+        t2.join(timeout=10)
+        assert not t1.is_alive() and not t2.is_alive()
+        eng_a.maybe_refresh(force=True)
+        eng_b.maybe_refresh(force=True)
+        ids_a = {p.policy_id for p in eng_a.list_policies()}
+        ids_b = {p.policy_id for p in eng_b.list_policies()}
+        assert ids_a == ids_b and len(ids_a) == 2
+        assert eng_a.version == eng_b.version == 2
+
+    # Cross-process + symlink target resolution test
+    mp_dir = tmp_path / "mp_sync"
+    mp_dir.mkdir()
+    real_sync = mp_dir / "real_sync.json"
+    link_sync = mp_dir / "link_sync.json"
+    link_sync.symlink_to(real_sync)
+
+    ctx = mp.get_context("spawn")
+    procs = [
+        ctx.Process(
+            target=_mp_policy_sync_worker,
+            args=(str(real_sync if i % 2 == 0 else link_sync), i),
+        )
+        for i in range(4)
+    ]
+    for proc in procs:
+        proc.start()
+    for proc in procs:
+        proc.join(timeout=30)
+        assert proc.exitcode == 0
+
+    observer = ZeroDayPolicyEngine(policy_sync_path=real_sync)
+    assert observer.version == 20
+    assert len(observer.list_policies()) == 20
+    assert link_sync.is_symlink()
+
+
+def test_beam_streaming_test_stream_write_to_text_and_missing_policy_fail_loud(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import io
+    import apache_beam as beam
+    from apache_beam.io.filesystems import FileSystems
+    from apache_beam.options.pipeline_options import StandardOptions
+    from apache_beam.testing.test_stream import TestStream
+    from apache_beam.utils.timestamp import Timestamp as BeamTimestamp
+    import cart_promo_pipeline as cpp
+
+    # 1. Fail loudly on missing local or gs:// --policy_rules_file and invalid --streaming_trigger_frequency
+    inp_file = tmp_path / "one.jsonl"
+    inp_file.write_text(_raw_event(event_id="e_one").model_dump_json() + "\n", encoding="utf-8")
+
+    with pytest.raises(FileNotFoundError):
+        run_pipeline(
+            [
+                "--runner=DirectRunner",
+                f"--input_file={inp_file}",
+                f"--output_dir={tmp_path / 'out_missing_local'}",
+                f"--policy_rules_file={tmp_path / 'does_not_exist.json'}",
+            ]
+        )
+
+    with pytest.raises(ValueError):
+        build_pipeline_options(["--streaming_trigger_frequency=0"])
+
+    gs_rules_uri = "gs://mock-fraud-bucket/rules.json"
+    gs_missing_uri = "gs://mock-fraud-bucket/missing_rules.json"
+    orig_exists = FileSystems.exists
+    orig_open = FileSystems.open
+
+    def fake_exists(path: str) -> bool:
+        if path == gs_rules_uri:
+            return True
+        if path == gs_missing_uri:
+            return False
+        return orig_exists(path)
+
+    def fake_open(path: str, *args: Any, **kwargs: Any) -> Any:
+        if path == gs_rules_uri:
+            return io.BytesIO(
+                json.dumps([{"rule_text": "Block DIGITAL_GIFT_CARD over $50"}]).encode("utf-8")
+            )
+        return orig_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(FileSystems, "exists", staticmethod(fake_exists))
+    monkeypatch.setattr(FileSystems, "open", staticmethod(fake_open))
+
+    with pytest.raises(FileNotFoundError):
+        run_pipeline(
+            [
+                "--runner=DirectRunner",
+                f"--input_file={inp_file}",
+                f"--output_dir={tmp_path / 'out_missing_gs'}",
+                f"--policy_rules_file={gs_missing_uri}",
+            ]
+        )
+
+    gs_out = tmp_path / "out_valid_gs"
+    gs_summary = run_pipeline(
+        [
+            "--runner=DirectRunner",
+            f"--input_file={inp_file}",
+            f"--output_dir={gs_out}",
+            f"--policy_rules_file={gs_rules_uri}",
+        ]
+    )
+    assert gs_summary["decisions_count"] == 1
+    gs_row = json.loads((gs_out / "decisions.jsonl").read_text(encoding="utf-8").strip())
+    assert gs_row["policy_version_applied"] >= 1
+
+    # 2. Streaming TestStream through _build_fraud_pipeline with FixedWindows(30) & WriteToText
+    t0_sec = 1_762_848_000
+    t0_ms = t0_sec * 1000
+
+    ev_stealth = _raw_event(
+        event_id="stream_stealth",
+        ts_ms=t0_ms,
+        device_id="dev_stream_stealth",
+        user_id="user_stream_stealth",
+        card_bin="541234",
+        amount_usd=120.0,
+        category="ELECTRONICS",
+        ip_type=IpType.DATACENTER_ASN,
+        vpn_or_datacenter_asn=True,
+        fingerprint_consistency=FingerprintConsistency.CONTRADICTION,
+        webgl_gpu_renderer="Google SwiftShader (Linux Server)",
+        screen_resolution="800x600",
+        form_fill_duration_ms=110,
+        mouse_movement_entropy=0.0,
+        scroll_count=0,
+    ).model_dump_json()
+
+    ev_ret_1 = _raw_event(
+        event_id="stream_ret_1",
+        ts_ms=t0_ms + 1_000,
+        device_id="dev_stream_ret",
+        user_id="user_stream_ret",
+        card_bin="414720",
+        amount_usd=45.0,
+        category="RETAIL",
+        ip_type=IpType.RESIDENTIAL_ISP,
+    ).model_dump_json()
+
+    ev_ret_2 = _raw_event(
+        event_id="stream_ret_2",
+        ts_ms=t0_ms + 40_000,
+        device_id="dev_stream_ret",
+        user_id="user_stream_ret",
+        card_bin="414720",
+        amount_usd=48.0,
+        category="RETAIL",
+        ip_type=IpType.RESIDENTIAL_ISP,
+    ).model_dump_json()
+
+    args, opts = build_pipeline_options(
+        [
+            "--runner=DirectRunner",
+            "--streaming_trigger_frequency=30",
+            "--region=us-central1",
+            "--use_public_ips=false",
+        ]
+    )
+    opts.view_as(StandardOptions).streaming = True
+
+    stream_out = tmp_path / "stream_out"
+    stream_sinks = tmp_path / "stream_sinks"
+    stream_out.mkdir(parents=True, exist_ok=True)
+    stream_sinks.mkdir(parents=True, exist_ok=True)
+
+    run_key = f"test_stream_{time.time_ns()}"
+    with cpp._RUNTIME_REGISTRY_LOCK:
+        cpp._RUNTIME_QUARANTINE_STORES[run_key] = HotGraphQuarantineStore()
+        cpp._RUNTIME_POLICY_ENGINES[run_key] = ZeroDayPolicyEngine()
+
+    try:
+        stream = (
+            TestStream()
+            .add_elements([ev_stealth, ev_ret_1, "{corrupted_json"], event_timestamp=BeamTimestamp(seconds=t0_sec))
+            .advance_watermark_to(BeamTimestamp(seconds=t0_sec + 35))
+            .add_elements([ev_ret_2], event_timestamp=BeamTimestamp(seconds=t0_sec + 40))
+            .advance_watermark_to_infinity()
+        )
+        with beam.Pipeline(options=opts) as p:
+            raw_lines = p | "TestStream" >> stream
+            cpp._build_fraud_pipeline(
+                p,
+                raw_lines=raw_lines,
+                args=args,
+                run_key=run_key,
+                is_streaming=True,
+                out_prefix=lambda name: str(stream_out / name),
+                sinks_prefix=lambda name: str(stream_sinks / name),
+            )
+    finally:
+        with cpp._RUNTIME_REGISTRY_LOCK:
+            cpp._RUNTIME_QUARANTINE_STORES.pop(run_key, None)
+            cpp._RUNTIME_POLICY_ENGINES.pop(run_key, None)
+
+    decision_files = sorted(stream_out.glob("decisions-*.jsonl"))
+    assert len(decision_files) >= 2
+    all_rows = [
+        json.loads(ln)
+        for f in decision_files
+        for ln in f.read_text(encoding="utf-8").splitlines()
+        if ln.strip()
+    ]
+    by_id = {r["event_id"]: r for r in all_rows}
+    assert set(by_id.keys()) == {"stream_stealth", "stream_ret_1", "stream_ret_2"}
+    assert by_id["stream_ret_2"]["canonical_payload"]["device_seen_count"] == 2
+    assert by_id["stream_ret_2"]["path_taken"] == PipelinePath.LGBM_CPU_CLEAN.value
+
+    quarantine_lines = [
+        ln
+        for f in sorted(stream_sinks.glob("hot_graph_quarantine-*.jsonl"))
+        for ln in f.read_text(encoding="utf-8").splitlines()
+        if ln.strip()
+    ]
+    assert len(quarantine_lines) == 1
+    assert json.loads(quarantine_lines[0])["event_id"] == "stream_stealth"
+
+    dead_letter_lines = [
+        ln
+        for f in sorted(stream_sinks.glob("dead_letter-*.jsonl"))
+        for ln in f.read_text(encoding="utf-8").splitlines()
+        if ln.strip()
+    ]
+    assert len(dead_letter_lines) == 1
+    assert json.loads(dead_letter_lines[0])["raw_line"] == "{corrupted_json"
+
+
+def test_vertex_psc_resource_path_resolution_and_predictions_unwrap(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import httpx
+
+    monkeypatch.delenv("VERTEX_PSC_BASE_URL", raising=False)
+    resource = "projects/my-proj/locations/us-central1/endpoints/123456789"
+    backend = VertexAIPSCvLLMBackend(resource)
+    assert backend.raw_endpoint == resource
+    assert (
+        backend.endpoint_url
+        == "https://us-central1-aiplatform.googleapis.com/v1/projects/my-proj/locations/us-central1/endpoints/123456789:predict"
+    )
+    assert backend.get_model_config()["raw_endpoint"] == resource
+
+    backend_predict = VertexAIPSCvLLMBackend(f"{resource}:predict")
+    assert backend_predict.endpoint_url == backend.endpoint_url
+
+    backend_psc = VertexAIPSCvLLMBackend(resource, psc_base_url="https://10.28.0.15:8443/")
+    assert (
+        backend_psc.endpoint_url
+        == "https://10.28.0.15:8443/v1/projects/my-proj/locations/us-central1/endpoints/123456789:predict"
+    )
+
+    with pytest.raises(ValueError):
+        VertexAIPSCvLLMBackend("invalid-endpoint-string")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert str(request.url) == backend.endpoint_url
+        return httpx.Response(
+            200,
+            json={
+                "predictions": [
+                    {
+                        "slots": {
+                            "q0": "D",
+                            "q1": "D",
+                            "q2": "ATO_PROXY_KILL_CHAIN",
+                            "q3": "HOT_GRAPH_QUARANTINE",
+                        },
+                        "slot_confidences": {"q0": 0.99, "q1": 0.98, "q2": 0.97, "q3": 0.99},
+                        "slot_entropies": {"q0": 0.01, "q1": 0.02, "q2": 0.03, "q3": 0.01},
+                        "reasoning_summary": "Vertex predictions[0] unwrapped",
+                        "diffusion_unmask_ms": 4.2,
+                    }
+                ]
+            },
+        )
+
+    backend._client = httpx.Client(transport=httpx.MockTransport(handler))
+    res = backend.unmask(_canonical_payload(), [])
+    assert res.fallback_used is False
+    assert res.backend_name == "VertexAIPSCvLLMBackend"
+    assert res.slots == DecisionSlots(
+        q0=RiskSeverityTier.CRITICAL,
+        q1=InlineAction.BLOCK_AND_LOCK,
+        q2=TaxonomyCode.ATO_PROXY_KILL_CHAIN,
+        q3=StorageRouting.HOT_GRAPH_QUARANTINE,
+    )
+    assert res.diffusion_unmask_ms == 4.2
+    assert res.reasoning_summary == "Vertex predictions[0] unwrapped"

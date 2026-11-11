@@ -601,3 +601,65 @@ def test_lgbm_single_row_cpu_latency_1000_calls() -> None:
     e2e_p99 = float(np.percentile(e2e_latencies_ms, 99))
     assert e2e_p50 <= 1.5, f"End-to-end predict_proba p50={e2e_p50:.4f}ms > 1.5ms"
     assert e2e_p99 <= 2.5, f"End-to-end predict_proba p99={e2e_p99:.4f}ms > 2.5ms"
+
+
+def test_lgbm_scorer_gs_uri_mocked_filesystems_parity_and_missing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import io
+    from apache_beam.io.filesystems import FileSystems
+
+    model_bytes = Path(DEFAULT_ARTIFACT_PATH).read_bytes()
+    valid_uri = "gs://mock-fraud-bucket/models/lgbm_fraud_triage.txt"
+    empty_uri = "gs://mock-fraud-bucket/models/empty.txt"
+    missing_uri = "gs://mock-fraud-bucket/models/missing.txt"
+
+    def fake_exists(path: str) -> bool:
+        return path in {valid_uri, empty_uri}
+
+    def fake_open(path: str) -> io.BytesIO:
+        if path == valid_uri:
+            return io.BytesIO(model_bytes)
+        if path == empty_uri:
+            return io.BytesIO(b"   \n")
+        raise FileNotFoundError(path)
+
+    monkeypatch.setattr(FileSystems, "exists", staticmethod(fake_exists))
+    monkeypatch.setattr(FileSystems, "open", staticmethod(fake_open))
+
+    local_scorer = LGBMTriageScorer(DEFAULT_ARTIFACT_PATH, warmup_calls=5)
+    gs_scorer = LGBMTriageScorer(valid_uri, warmup_calls=5)
+    assert gs_scorer.model_path == valid_uri
+
+    probes = [
+        _make_payload(amount_usd=82.5, device_seen_count=12),
+        _make_payload(
+            amount_usd=210.0,
+            category="DIGITAL_GIFT_CARD",
+            cvv_match=False,
+            txns_count_5m=10,
+            prior_cvv_failures_5m=6,
+            cvv_failure_rate_5m=0.6,
+            ip_type=IpType.DATACENTER_ASN,
+            vpn_or_datacenter_asn=True,
+        ),
+        _make_payload(
+            is_first_time_device=True,
+            device_seen_count=1,
+            amount_usd=95.0,
+            ip_type=IpType.MOBILE_5G,
+        ),
+    ]
+    for probe in probes:
+        assert np.isclose(
+            gs_scorer.predict_proba(probe),
+            local_scorer.predict_proba(probe),
+            atol=1e-12,
+        )
+
+    with pytest.raises(FileNotFoundError):
+        LGBMTriageScorer(missing_uri, warmup_calls=0)
+    with pytest.raises(ValueError):
+        LGBMTriageScorer(empty_uri, warmup_calls=0)
+    with pytest.raises(ValueError):
+        LGBMTriageScorer("   ", warmup_calls=0)
