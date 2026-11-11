@@ -137,13 +137,31 @@ class LGBMTriageScorer:
         *,
         warmup_calls: int = 100,
     ) -> None:
-        self.model_path = Path(model_path)
-        if not self.model_path.exists():
-            raise FileNotFoundError(
-                f"LightGBM artifact not found at {self.model_path}. "
-                "Run `python -m models.lgbm_trainer` first."
-            )
-        self._booster = lgb.Booster(model_file=str(self.model_path))
+        raw_path = str(model_path).strip()
+        if not raw_path:
+            raise ValueError("model_path must not be empty")
+        if raw_path.startswith("gs://"):
+            from apache_beam.io.filesystems import FileSystems
+
+            self.model_path: Path | str = raw_path
+            if not FileSystems.exists(raw_path):
+                raise FileNotFoundError(
+                    f"LightGBM artifact not found at {raw_path}."
+                )
+            with FileSystems.open(raw_path) as fh:
+                model_text = fh.read().decode("utf-8")
+            if not model_text.strip():
+                raise ValueError(f"LightGBM artifact at {raw_path} is empty")
+            self._booster = lgb.Booster(model_str=model_text)
+        else:
+            local_path = Path(model_path)
+            self.model_path = local_path
+            if not local_path.exists():
+                raise FileNotFoundError(
+                    f"LightGBM artifact not found at {local_path}. "
+                    "Run `python -m models.lgbm_trainer` first."
+                )
+            self._booster = lgb.Booster(model_file=str(local_path))
         self._local = threading.local()
 
         if warmup_calls > 0:

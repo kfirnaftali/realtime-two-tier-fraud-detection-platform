@@ -16,12 +16,14 @@ import argparse
 import json
 import logging
 import os
+import threading
 import time
 from pathlib import Path
-from typing import Any, Iterable, Optional, Sequence
+from typing import Any, Callable, Iterable, Optional, Sequence
 
 import apache_beam as beam
 from apache_beam import coders
+from apache_beam.io.filesystems import FileSystems
 from apache_beam.ml.inference.base import KeyedModelHandler, ModelHandler, PredictionResult, RunInference
 from apache_beam.options.pipeline_options import GoogleCloudOptions, PipelineOptions, StandardOptions, WorkerOptions
 from apache_beam.transforms.timeutil import TimeDomain
@@ -33,6 +35,7 @@ from backend.diffusion_gemma_engine import (
     DiffusionGemmaEngine,
     LocalDeterministicDiffusionBackend,
     VertexAIPSCvLLMBackend,
+    apply_pre_checkout_watch_guard,
     classify_triage_route,
 )
 from backend.policy_engine import PolicyMatchResult, ZeroDayPolicyEngine
@@ -46,6 +49,7 @@ from backend.session_window import (
 from fraud_platform.schemas import (
     CanonicalFraudPayload,
     DecisionSlots,
+    EventType,
     InlineAction,
     LGBMTriage,
     LatencyBreakdownMs,
@@ -65,8 +69,65 @@ logger = logging.getLogger(__name__)
 # Process-local store registry so DirectRunner / FnApiRunner workers and callers
 # can pass shared HotGraphQuarantineStore / ZeroDayPolicyEngine instances cleanly
 # without requiring pickling of locks across Beam DoFn construction.
+_RUNTIME_REGISTRY_LOCK = threading.Lock()
 _RUNTIME_QUARANTINE_STORES: dict[str, HotGraphQuarantineStore] = {}
 _RUNTIME_POLICY_ENGINES: dict[str, ZeroDayPolicyEngine] = {}
+
+
+def _read_text_from_path(path_str: str) -> str:
+    """Read UTF-8 text from local filesystem or gs:// URI; fail loudly if missing."""
+    raw = str(path_str).strip()
+    if not raw:
+        raise FileNotFoundError("Policy rules file path must not be empty")
+    if raw.startswith("gs://"):
+        if not FileSystems.exists(raw):
+            raise FileNotFoundError(f"Policy rules file not found: {raw}")
+        with FileSystems.open(raw) as fh:
+            return fh.read().decode("utf-8")
+    p = Path(raw)
+    if not p.is_file():
+        raise FileNotFoundError(f"Policy rules file not found: {raw}")
+    return p.read_text(encoding="utf-8")
+
+
+def _load_rules_from_file(eng: ZeroDayPolicyEngine, policy_rules_file: str) -> None:
+    """Load JSON snapshot dict or rule list into a ZeroDayPolicyEngine."""
+    text = _read_text_from_path(policy_rules_file)
+    if not text.strip():
+        return
+    raw = json.loads(text)
+    if isinstance(raw, dict) and "policies" in raw:
+        snapshot = dict(raw)
+        if snapshot.get("policies") and int(snapshot.get("version", 0)) <= 0:
+            snapshot["version"] = max(1, len(snapshot["policies"]))
+        eng.apply_remote_snapshot(snapshot)
+    elif isinstance(raw, list):
+        for item in raw:
+            if isinstance(item, str):
+                eng.add_policy(item)
+            elif isinstance(item, dict) and "rule_text" in item:
+                eng.add_policy(
+                    item["rule_text"],
+                    action=item.get("action"),
+                    author=item.get("author", "analyst"),
+                    severity=item.get("severity"),
+                    storage_routing=item.get("storage_routing"),
+                )
+
+
+def _get_or_init_policy_engine(
+    policy_key: str,
+    policy_rules_file: Optional[str] = None,
+) -> ZeroDayPolicyEngine:
+    """Thread-safe lookup/initialization of ZeroDayPolicyEngine for a Beam worker."""
+    with _RUNTIME_REGISTRY_LOCK:
+        eng = _RUNTIME_POLICY_ENGINES.get(policy_key)
+        if eng is None:
+            eng = ZeroDayPolicyEngine()
+            if policy_rules_file:
+                _load_rules_from_file(eng, policy_rules_file)
+            _RUNTIME_POLICY_ENGINES[policy_key] = eng
+        return eng
 
 
 def normalize_beam_cli_args(argv: Sequence[str]) -> list[str]:
@@ -116,6 +177,7 @@ def build_pipeline_options(
     parser.add_argument("--input_file", default=None)
     parser.add_argument("--input_subscription", default=None)
     parser.add_argument("--output_dir", default="pipeline_output")
+    parser.add_argument("--sinks_dir", default=None)
     parser.add_argument("--project", default=None)
     parser.add_argument("--region", default="us-central1")
     parser.add_argument("--subnetwork", default=None)
@@ -125,6 +187,7 @@ def build_pipeline_options(
     parser.add_argument("--diffusion_gemma_endpoint", default=None)
     parser.add_argument("--lgbm_model_path", default=str(DEFAULT_ARTIFACT_PATH))
     parser.add_argument("--policy_rules_file", default=None)
+    parser.add_argument("--streaming_trigger_frequency", type=int, default=60)
     parser.add_argument(
         "--use_public_ips",
         action=argparse.BooleanOptionalAction,
@@ -132,6 +195,10 @@ def build_pipeline_options(
     )
 
     known, beam_remaining = parser.parse_known_args(norm_argv)
+    if known.streaming_trigger_frequency <= 0:
+        raise ValueError(
+            f"--streaming_trigger_frequency must be > 0, got {known.streaming_trigger_frequency}"
+        )
 
     # Reconstruct Beam options cleanly
     beam_flags = list(beam_remaining)
@@ -275,15 +342,23 @@ class QuarantinePreCheckDoFn(beam.DoFn):
 
     QUARANTINED_TAG = "quarantined"
 
-    def __init__(self, store_key: str) -> None:
+    def __init__(
+        self,
+        store_key: str,
+        policy_key: Optional[str] = None,
+        policy_rules_file: Optional[str] = None,
+    ) -> None:
         self.store_key = store_key
+        self.policy_key = policy_key or store_key
+        self.policy_rules_file = policy_rules_file
 
     def _get_store(self) -> HotGraphQuarantineStore:
-        store = _RUNTIME_QUARANTINE_STORES.get(self.store_key)
-        if store is None:
-            store = HotGraphQuarantineStore()
-            _RUNTIME_QUARANTINE_STORES[self.store_key] = store
-        return store
+        with _RUNTIME_REGISTRY_LOCK:
+            store = _RUNTIME_QUARANTINE_STORES.get(self.store_key)
+            if store is None:
+                store = HotGraphQuarantineStore()
+                _RUNTIME_QUARANTINE_STORES[self.store_key] = store
+            return store
 
     def process(self, element: tuple[str, dict[str, Any]]) -> Iterable[Any]:
         t0 = time.perf_counter_ns()
@@ -314,6 +389,9 @@ class QuarantinePreCheckDoFn(beam.DoFn):
                 ),
             )
             window_read_ms = float(ctx.get("window_read_ms", 0.0))
+            policy_version = _get_or_init_policy_engine(
+                self.policy_key, self.policy_rules_file
+            ).version
             scored = ScoredDecisionEvent(
                 event_id=payload.event_id,
                 timestamp_epoch_ms=payload.timestamp_epoch_ms,
@@ -335,13 +413,13 @@ class QuarantinePreCheckDoFn(beam.DoFn):
                     diffusion_unmask_ms=0.0,
                     total_ms=window_read_ms + lookup_ms,
                 ),
-                policy_version_applied=0,
+                policy_version_applied=policy_version,
                 matched_policy_ids=[],
                 reasoning_summary=f"Stage 0 CPU Quarantine Hit: {entry.reason}",
                 canonical_payload=payload,
             )
-            out_dict = scored.model_dump(mode="json")
-            out_dict["decision"] = scored.decision_slots.model_dump(mode="json")
+            out_dict = scored.model_dump(mode="json", by_alias=True)
+            out_dict["decision"] = scored.decision_slots.model_dump(mode="json", by_alias=True)
             yield beam.pvalue.TaggedOutput(self.QUARANTINED_TAG, out_dict)
             return
 
@@ -419,25 +497,7 @@ class ZeroDayPolicyPreCheckDoFn(beam.DoFn):
         self.policy_rules_file = policy_rules_file
 
     def _get_engine(self) -> ZeroDayPolicyEngine:
-        eng = _RUNTIME_POLICY_ENGINES.get(self.policy_key)
-        if eng is None:
-            eng = ZeroDayPolicyEngine()
-            if self.policy_rules_file and Path(self.policy_rules_file).exists():
-                raw = json.loads(Path(self.policy_rules_file).read_text(encoding="utf-8"))
-                if isinstance(raw, dict) and "policies" in raw:
-                    eng.apply_remote_snapshot(raw)
-                elif isinstance(raw, list):
-                    for item in raw:
-                        if isinstance(item, str):
-                            eng.add_policy(item)
-                        elif isinstance(item, dict) and "rule_text" in item:
-                            eng.add_policy(
-                                item["rule_text"],
-                                action=item.get("action"),
-                                author=item.get("author", "analyst"),
-                            )
-            _RUNTIME_POLICY_ENGINES[self.policy_key] = eng
-        return eng
+        return _get_or_init_policy_engine(self.policy_key, self.policy_rules_file)
 
     def process(self, element: tuple[str, PredictionResult]) -> Iterable[tuple[str, dict[str, Any]]]:
         device_id, pred = element
@@ -466,8 +526,12 @@ class ZeroDayPolicyPreCheckDoFn(beam.DoFn):
         path_taken, routing_reason = classify_triage_route(payload, policy_match)
         payload.in_worker_lgbm_triage.routing_reason = routing_reason
 
+        raw_et = ev.get("event_type", EventType.CHECKOUT.value)
+        event_type_val = raw_et.value if isinstance(raw_et, EventType) else str(raw_et)
+
         enriched = {
             "payload": payload.model_dump(by_alias=True),
+            "event_type": event_type_val,
             "path_taken": path_taken.value,
             "routing_reason": routing_reason,
             "window_read_ms": float(ctx.get("window_read_ms", 0.0)),
@@ -550,8 +614,10 @@ class BuildCpuFastDecisionDoFn(beam.DoFn):
             reasoning_summary=reason,
             canonical_payload=payload,
         )
-        out = scored.model_dump(mode="json")
-        out["decision"] = scored.decision_slots.model_dump(mode="json")
+        event_type = EventType(item.get("event_type", EventType.CHECKOUT.value))
+        scored = apply_pre_checkout_watch_guard(scored, event_type)
+        out = scored.model_dump(mode="json", by_alias=True)
+        out["decision"] = scored.decision_slots.model_dump(mode="json", by_alias=True)
         yield out
 
 
@@ -573,10 +639,12 @@ class DiffusionGemmaModelHandler(
         endpoint_url: Optional[str] = None,
         lgbm_model_path: str = str(DEFAULT_ARTIFACT_PATH),
         policy_key: str = "default",
+        policy_rules_file: Optional[str] = None,
     ) -> None:
         self.endpoint_url = endpoint_url
         self.lgbm_model_path = str(lgbm_model_path)
         self.policy_key = policy_key
+        self.policy_rules_file = policy_rules_file
 
     def load_model(self) -> _DiffusionRunnerHolder:
         backend = (
@@ -587,7 +655,7 @@ class DiffusionGemmaModelHandler(
             if self.endpoint_url
             else LocalDeterministicDiffusionBackend()
         )
-        policy_engine = _RUNTIME_POLICY_ENGINES.get(self.policy_key) or ZeroDayPolicyEngine()
+        policy_engine = _get_or_init_policy_engine(self.policy_key, self.policy_rules_file)
         engine = DiffusionGemmaEngine(
             policy_engine=policy_engine,
             diffusion_backend=backend,
@@ -614,10 +682,148 @@ class DiffusionGemmaModelHandler(
                 policy_match=policy_match,
                 apply_q3_sink=False,
             )
-            out = scored.model_dump(mode="json")
-            out["decision"] = scored.decision_slots.model_dump(mode="json")
+            event_type = EventType(item.get("event_type", EventType.CHECKOUT.value))
+            scored = apply_pre_checkout_watch_guard(scored, event_type)
+            out = scored.model_dump(mode="json", by_alias=True)
+            out["decision"] = scored.decision_slots.model_dump(mode="json", by_alias=True)
             results.append(PredictionResult(example=item, inference=out))
         return results
+
+
+class ReconcileQuarantineFeedbackDoFn(beam.DoFn):
+    """Chronologically propagate Stage 0 HOT_GRAPH_QUARANTINE feedback per device within a Beam bundle/window."""
+
+    def __init__(self, store_key: str) -> None:
+        self.store_key = store_key
+
+    def _get_store(self) -> HotGraphQuarantineStore:
+        with _RUNTIME_REGISTRY_LOCK:
+            store = _RUNTIME_QUARANTINE_STORES.get(self.store_key)
+            if store is None:
+                store = HotGraphQuarantineStore()
+                _RUNTIME_QUARANTINE_STORES[self.store_key] = store
+            return store
+
+    @staticmethod
+    def _sort_key(item: dict[str, Any]) -> tuple[int, int, str]:
+        ts = int(item.get("timestamp_epoch_ms", 0))
+        seen = int(item.get("canonical_payload", {}).get("device_seen_count", 0))
+        eid = str(item.get("event_id", ""))
+        return (ts, seen, eid)
+
+    def process(self, element: tuple[str, Iterable[dict[str, Any]]]) -> Iterable[dict[str, Any]]:
+        device_id, raw_items = element
+        items = sorted(raw_items, key=self._sort_key)
+        store = self._get_store()
+
+        active_reason: Optional[str] = None
+        active_taxonomy: Optional[str] = None
+
+        for item in items:
+            if item.get("quarantine_hit"):
+                slots = item.get("decision_slots", {})
+                if active_reason is None:
+                    active_reason = str(item.get("reasoning_summary") or "HOT_GRAPH_QUARANTINE")
+                if active_taxonomy is None:
+                    active_taxonomy = str(slots.get("q2") or TaxonomyCode.ATO_PROXY_KILL_CHAIN.value)
+                yield item
+                continue
+
+            payload_dict = item.get("canonical_payload", {})
+            user_id = str(payload_dict.get("user_context", {}).get("user_id", "") or "")
+            card_bin = str(payload_dict.get("transaction", {}).get("card_bin", "") or "")
+
+            matched_entry = None
+            if active_reason is None:
+                matched_entry = store.is_quarantined(
+                    device_id,
+                    user_id=user_id or None,
+                    card_bin=card_bin or None,
+                )
+                if matched_entry is not None:
+                    active_reason = matched_entry.reason
+                    active_taxonomy = (
+                        matched_entry.taxonomy.value
+                        if matched_entry.taxonomy is not None
+                        else TaxonomyCode.ATO_PROXY_KILL_CHAIN.value
+                    )
+            else:
+                # Increment store hit_count if entry is already registered
+                store.is_quarantined(
+                    device_id,
+                    user_id=user_id or None,
+                    card_bin=card_bin or None,
+                )
+
+            if active_reason is not None:
+                reconciled = dict(item)
+                reconciled_payload = dict(payload_dict)
+                reconciled_payload["in_worker_lgbm_triage"] = {
+                    "p_fraud_score": 1.0,
+                    "routing_reason": "CPU_HOT_GRAPH_QUARANTINE",
+                }
+                lat = reconciled.get("latency_breakdown_ms", {})
+                w_ms = float(lat.get("window_read_ms", 0.0))
+                q_ms = float(lat.get("quarantine_lookup_ms", 0.0))
+                slots_dict = {
+                    "q0": RiskSeverityTier.CRITICAL.value,
+                    "q1": InlineAction.BLOCK_AND_LOCK.value,
+                    "q2": active_taxonomy or TaxonomyCode.ATO_PROXY_KILL_CHAIN.value,
+                    "q3": StorageRouting.HOT_GRAPH_QUARANTINE.value,
+                }
+                reconciled["path_taken"] = PipelinePath.QUARANTINE_CPU_BLOCK.value
+                reconciled["cpu_offloaded"] = True
+                reconciled["quarantine_hit"] = True
+                reconciled["decision_slots"] = slots_dict
+                reconciled["decision"] = dict(slots_dict)
+                reconciled["latency_breakdown_ms"] = {
+                    "window_read_ms": w_ms,
+                    "quarantine_lookup_ms": q_ms,
+                    "lgbm_cpu_ms": 0.0,
+                    "psc_hop_ms": 0.0,
+                    "diffusion_unmask_ms": 0.0,
+                    "total_ms": w_ms + q_ms,
+                }
+                reconciled["matched_policy_ids"] = []
+                reconciled["reasoning_summary"] = (
+                    active_reason
+                    if active_reason.startswith("Stage 0 CPU Quarantine Hit:")
+                    else f"Stage 0 CPU Quarantine Hit: {active_reason}"
+                )
+                reconciled["canonical_payload"] = reconciled_payload
+                yield reconciled
+                continue
+
+            yield item
+
+            slots = item.get("decision_slots", {})
+            q3_val = slots.get("q3") or item.get("decision", {}).get("q3")
+            if q3_val == StorageRouting.HOT_GRAPH_QUARANTINE.value:
+                q2_val = slots.get("q2")
+                q0_val = slots.get("q0")
+                reason = str(item.get("reasoning_summary") or "HOT_GRAPH_QUARANTINE")
+                perms = payload_dict.get("dataflow_5m_window_permutations", {})
+                distinct_users = int(
+                    perms.get(
+                        "device_id#user_id_distinct_count",
+                        perms.get("device_id_user_id_distinct_count", 1),
+                    )
+                )
+                should_link_user = bool(user_id.strip()) and (
+                    q2_val in {TaxonomyCode.FIRST_TIMER_STEALTH_BOT.value, TaxonomyCode.BIN_TESTING_RING.value}
+                    or (item.get("path_taken") == PipelinePath.LGBM_CPU_BOT.value and distinct_users == 1)
+                )
+                store.quarantine(
+                    device_id=device_id,
+                    reason=reason,
+                    taxonomy=TaxonomyCode(q2_val) if q2_val else None,
+                    severity=RiskSeverityTier(q0_val) if q0_val else RiskSeverityTier.CRITICAL,
+                    event_id=item.get("event_id"),
+                    timestamp_epoch_ms=item.get("timestamp_epoch_ms"),
+                    linked_user_ids=[user_id] if should_link_user else (),
+                )
+                active_reason = reason
+                active_taxonomy = q2_val or TaxonomyCode.ATO_PROXY_KILL_CHAIN.value
 
 
 class RouteQ3SinkDoFn(beam.DoFn):
@@ -631,11 +837,12 @@ class RouteQ3SinkDoFn(beam.DoFn):
         self.store_key = store_key
 
     def _get_store(self) -> HotGraphQuarantineStore:
-        store = _RUNTIME_QUARANTINE_STORES.get(self.store_key)
-        if store is None:
-            store = HotGraphQuarantineStore()
-            _RUNTIME_QUARANTINE_STORES[self.store_key] = store
-        return store
+        with _RUNTIME_REGISTRY_LOCK:
+            store = _RUNTIME_QUARANTINE_STORES.get(self.store_key)
+            if store is None:
+                store = HotGraphQuarantineStore()
+                _RUNTIME_QUARANTINE_STORES[self.store_key] = store
+            return store
 
     def process(self, element: dict[str, Any]) -> Iterable[Any]:
         line = json.dumps(element, separators=(",", ":"))
@@ -647,14 +854,33 @@ class RouteQ3SinkDoFn(beam.DoFn):
 
         store = self._get_store()
         if q3_val == StorageRouting.HOT_GRAPH_QUARANTINE.value:
-            store.quarantine(
-                device_id=device_id,
-                reason=reason or "HOT_GRAPH_QUARANTINE",
-                taxonomy=TaxonomyCode(q2_val) if q2_val else None,
-                severity=RiskSeverityTier(q0_val) if q0_val else RiskSeverityTier.CRITICAL,
-                event_id=element.get("event_id"),
-                timestamp_epoch_ms=element.get("timestamp_epoch_ms"),
-            )
+            if not element.get("quarantine_hit"):
+                user_id = (
+                    element.get("canonical_payload", {})
+                    .get("user_context", {})
+                    .get("user_id")
+                )
+                path_val = element.get("path_taken")
+                perms = element.get("canonical_payload", {}).get("dataflow_5m_window_permutations", {})
+                distinct_users = int(
+                    perms.get(
+                        "device_id#user_id_distinct_count",
+                        perms.get("device_id_user_id_distinct_count", 1),
+                    )
+                )
+                should_link_user = bool(user_id and str(user_id).strip()) and (
+                    q2_val in {TaxonomyCode.FIRST_TIMER_STEALTH_BOT.value, TaxonomyCode.BIN_TESTING_RING.value}
+                    or (path_val == PipelinePath.LGBM_CPU_BOT.value and distinct_users == 1)
+                )
+                store.quarantine(
+                    device_id=device_id,
+                    reason=reason or "HOT_GRAPH_QUARANTINE",
+                    taxonomy=TaxonomyCode(q2_val) if q2_val else None,
+                    severity=RiskSeverityTier(q0_val) if q0_val else RiskSeverityTier.CRITICAL,
+                    event_id=element.get("event_id"),
+                    timestamp_epoch_ms=element.get("timestamp_epoch_ms"),
+                    linked_user_ids=[str(user_id)] if should_link_user else (),
+                )
             yield beam.pvalue.TaggedOutput(self.HOT_QUARANTINE_TAG, line)
         elif q3_val == StorageRouting.HOT_GRAPH_WATCH.value:
             store.watch(
@@ -677,6 +903,166 @@ class RouteQ3SinkDoFn(beam.DoFn):
 # ---------------------------------------------------------------------------
 
 
+def _build_fraud_pipeline(
+    p: beam.Pipeline,
+    *,
+    raw_lines: beam.PCollection[str],
+    args: argparse.Namespace,
+    run_key: str,
+    is_streaming: bool,
+    out_prefix: Callable[[str], str],
+    sinks_prefix: Optional[Callable[[str], str]] = None,
+) -> None:
+    """Attach the full stateful fraud detection DAG and sinks to a Beam Pipeline."""
+    parsed = (
+        raw_lines
+        | "ParseRawEvents"
+        >> beam.ParDo(ParseRawEventDoFn()).with_outputs(
+            ParseRawEventDoFn.DEAD_LETTER_TAG,
+            main="events",
+        )
+    )
+    keyed_events = (
+        parsed.events
+        | "TypeKeyedEvents"
+        >> beam.Map(lambda kv: kv).with_output_types(tuple[str, dict[str, Any]])
+    )
+
+    windowed = (
+        keyed_events
+        | "Stateful5mSessionWindow"
+        >> beam.ParDo(StatefulSessionWindowDoFn()).with_output_types(
+            tuple[str, dict[str, Any]]
+        )
+    )
+
+    trigger_freq = max(1, int(getattr(args, "streaming_trigger_frequency", 60)))
+    if is_streaming:
+        downstream_input = (
+            windowed
+            | "WindowForStreaming" >> beam.WindowInto(beam.window.FixedWindows(trigger_freq))
+        )
+    else:
+        downstream_input = windowed
+
+    quarantine_checked = (
+        downstream_input
+        | "Stage0QuarantineCheck"
+        >> beam.ParDo(
+            QuarantinePreCheckDoFn(
+                run_key,
+                policy_key=run_key,
+                policy_rules_file=args.policy_rules_file,
+            )
+        ).with_outputs(
+            QuarantinePreCheckDoFn.QUARANTINED_TAG,
+            main="to_lgbm",
+        )
+    )
+
+    lgbm_scored = (
+        quarantine_checked.to_lgbm
+        | "TypeToLGBM"
+        >> beam.Map(lambda kv: kv).with_output_types(tuple[str, dict[str, Any]])
+        | "LightGBMCPUInference"
+        >> RunInference(
+            KeyedModelHandler(LGBMModelHandler(args.lgbm_model_path))
+        )
+    )
+
+    policy_checked = (
+        lgbm_scored
+        | "ZeroDayPolicyPreCheck"
+        >> beam.ParDo(ZeroDayPolicyPreCheckDoFn(run_key, args.policy_rules_file))
+    )
+
+    p_clean, p_bot, p_smart = (
+        policy_checked | "Stage3TriageFork" >> beam.Partition(triage_partition_fn, 3)
+    )
+
+    cpu_clean_decisions = (
+        p_clean | "BuildCPUCleanVerdict" >> beam.ParDo(BuildCpuFastDecisionDoFn())
+    )
+    cpu_bot_decisions = (
+        p_bot | "BuildCPUBotVerdict" >> beam.ParDo(BuildCpuFastDecisionDoFn())
+    )
+    smart_decisions = (
+        p_smart
+        | "TypeToSmartPath"
+        >> beam.Map(lambda kv: kv).with_output_types(tuple[str, dict[str, Any]])
+        | "DiffusionGemmaSmartPath"
+        >> RunInference(
+            KeyedModelHandler(
+                DiffusionGemmaModelHandler(
+                    endpoint_url=args.diffusion_gemma_endpoint,
+                    lgbm_model_path=args.lgbm_model_path,
+                    policy_key=run_key,
+                    policy_rules_file=args.policy_rules_file,
+                )
+            )
+        )
+        | "UnwrapSmartInference" >> beam.Map(lambda kv: kv[1].inference)
+    )
+
+    all_decisions = (
+        quarantine_checked[QuarantinePreCheckDoFn.QUARANTINED_TAG],
+        cpu_clean_decisions,
+        cpu_bot_decisions,
+        smart_decisions,
+    ) | "FlattenDecisions" >> beam.Flatten()
+
+    reconciled_decisions = (
+        all_decisions
+        | "KeyDecisionsByDevice"
+        >> beam.Map(lambda item: (str(item["device_id"]), item)).with_output_types(
+            tuple[str, dict[str, Any]]
+        )
+        | "GroupByDeviceForQuarantineFeedback" >> beam.GroupByKey()
+        | "ReconcileStage0QuarantineFeedback"
+        >> beam.ParDo(ReconcileQuarantineFeedbackDoFn(run_key))
+    )
+
+    routed = (
+        reconciled_decisions
+        | "RouteQ3Sinks"
+        >> beam.ParDo(RouteQ3SinkDoFn(run_key)).with_outputs(
+            RouteQ3SinkDoFn.COLD_ARCHIVE_TAG,
+            RouteQ3SinkDoFn.HOT_WATCH_TAG,
+            RouteQ3SinkDoFn.HOT_QUARANTINE_TAG,
+            main="all",
+        )
+    )
+
+    write_kwargs: dict[str, Any] = {"file_name_suffix": ".jsonl"}
+    if is_streaming:
+        write_kwargs["triggering_frequency"] = trigger_freq
+    else:
+        write_kwargs["num_shards"] = 1
+        write_kwargs["shard_name_template"] = ""
+
+    routed.all | "WriteAllDecisions" >> beam.io.WriteToText(
+        out_prefix("decisions"),
+        **write_kwargs,
+    )
+    if sinks_prefix is not None:
+        routed[RouteQ3SinkDoFn.COLD_ARCHIVE_TAG] | "WriteColdArchive" >> beam.io.WriteToText(
+            sinks_prefix("cold_dispute_archive"),
+            **write_kwargs,
+        )
+        routed[RouteQ3SinkDoFn.HOT_WATCH_TAG] | "WriteHotWatch" >> beam.io.WriteToText(
+            sinks_prefix("hot_graph_watch"),
+            **write_kwargs,
+        )
+        routed[RouteQ3SinkDoFn.HOT_QUARANTINE_TAG] | "WriteHotQuarantine" >> beam.io.WriteToText(
+            sinks_prefix("hot_graph_quarantine"),
+            **write_kwargs,
+        )
+        parsed[ParseRawEventDoFn.DEAD_LETTER_TAG] | "WriteDeadLetter" >> beam.io.WriteToText(
+            sinks_prefix("dead_letter"),
+            **write_kwargs,
+        )
+
+
 def run_pipeline(
     argv: Optional[Sequence[str]] = None,
     *,
@@ -689,8 +1075,12 @@ def run_pipeline(
         raise ValueError("Either --input_file or --input_subscription must be provided")
 
     run_key = f"run_{os.getpid()}_{time.time_ns()}"
-    _RUNTIME_QUARANTINE_STORES[run_key] = quarantine_store or HotGraphQuarantineStore()
-    _RUNTIME_POLICY_ENGINES[run_key] = policy_engine or ZeroDayPolicyEngine()
+    resolved_policy_engine = policy_engine or ZeroDayPolicyEngine()
+    if args.policy_rules_file and str(args.policy_rules_file).strip():
+        _load_rules_from_file(resolved_policy_engine, args.policy_rules_file)
+    with _RUNTIME_REGISTRY_LOCK:
+        _RUNTIME_QUARANTINE_STORES[run_key] = quarantine_store or HotGraphQuarantineStore()
+        _RUNTIME_POLICY_ENGINES[run_key] = resolved_policy_engine
 
     out_dir = Path(args.output_dir)
     if not str(args.output_dir).startswith("gs://"):
@@ -699,6 +1089,19 @@ def run_pipeline(
     else:
         base = str(args.output_dir).rstrip("/")
         out_prefix = lambda name: f"{base}/{name}"
+
+    sinks_prefix: Optional[Callable[[str], str]] = None
+    if args.sinks_dir:
+        sinks_str = str(args.sinks_dir)
+        if not sinks_str.startswith("gs://"):
+            sinks_path = Path(sinks_str)
+            sinks_path.mkdir(parents=True, exist_ok=True)
+            sinks_prefix = lambda name: str(sinks_path / name)
+        else:
+            sinks_base = sinks_str.rstrip("/")
+            sinks_prefix = lambda name: f"{sinks_base}/{name}"
+
+    is_streaming = bool(pipeline_options.view_as(StandardOptions).streaming)
 
     try:
         with beam.Pipeline(options=pipeline_options) as p:
@@ -711,141 +1114,40 @@ def run_pipeline(
                     lambda b: b.decode("utf-8") if isinstance(b, (bytes, bytearray)) else str(b)
                 )
 
-            parsed = (
-                raw_lines
-                | "ParseRawEvents"
-                >> beam.ParDo(ParseRawEventDoFn()).with_outputs(
-                    ParseRawEventDoFn.DEAD_LETTER_TAG,
-                    main="events",
-                )
-            )
-            keyed_events = (
-                parsed.events
-                | "TypeKeyedEvents"
-                >> beam.Map(lambda kv: kv).with_output_types(tuple[str, dict[str, Any]])
-            )
-
-            windowed = (
-                keyed_events
-                | "Stateful5mSessionWindow"
-                >> beam.ParDo(StatefulSessionWindowDoFn()).with_output_types(
-                    tuple[str, dict[str, Any]]
-                )
-            )
-
-            quarantine_checked = (
-                windowed
-                | "Stage0QuarantineCheck"
-                >> beam.ParDo(QuarantinePreCheckDoFn(run_key)).with_outputs(
-                    QuarantinePreCheckDoFn.QUARANTINED_TAG,
-                    main="to_lgbm",
-                )
-            )
-
-            lgbm_scored = (
-                quarantine_checked.to_lgbm
-                | "TypeToLGBM"
-                >> beam.Map(lambda kv: kv).with_output_types(tuple[str, dict[str, Any]])
-                | "LightGBMCPUInference"
-                >> RunInference(
-                    KeyedModelHandler(LGBMModelHandler(args.lgbm_model_path))
-                )
-            )
-
-            policy_checked = (
-                lgbm_scored
-                | "ZeroDayPolicyPreCheck"
-                >> beam.ParDo(ZeroDayPolicyPreCheckDoFn(run_key, args.policy_rules_file))
-            )
-
-            p_clean, p_bot, p_smart = (
-                policy_checked | "Stage3TriageFork" >> beam.Partition(triage_partition_fn, 3)
-            )
-
-            cpu_clean_decisions = (
-                p_clean | "BuildCPUCleanVerdict" >> beam.ParDo(BuildCpuFastDecisionDoFn())
-            )
-            cpu_bot_decisions = (
-                p_bot | "BuildCPUBotVerdict" >> beam.ParDo(BuildCpuFastDecisionDoFn())
-            )
-            smart_decisions = (
-                p_smart
-                | "TypeToSmartPath"
-                >> beam.Map(lambda kv: kv).with_output_types(tuple[str, dict[str, Any]])
-                | "DiffusionGemmaSmartPath"
-                >> RunInference(
-                    KeyedModelHandler(
-                        DiffusionGemmaModelHandler(
-                            endpoint_url=args.diffusion_gemma_endpoint,
-                            lgbm_model_path=args.lgbm_model_path,
-                            policy_key=run_key,
-                        )
-                    )
-                )
-                | "UnwrapSmartInference" >> beam.Map(lambda kv: kv[1].inference)
-            )
-
-            all_decisions = (
-                quarantine_checked[QuarantinePreCheckDoFn.QUARANTINED_TAG],
-                cpu_clean_decisions,
-                cpu_bot_decisions,
-                smart_decisions,
-            ) | "FlattenDecisions" >> beam.Flatten()
-
-            routed = (
-                all_decisions
-                | "RouteQ3Sinks"
-                >> beam.ParDo(RouteQ3SinkDoFn(run_key)).with_outputs(
-                    RouteQ3SinkDoFn.COLD_ARCHIVE_TAG,
-                    RouteQ3SinkDoFn.HOT_WATCH_TAG,
-                    RouteQ3SinkDoFn.HOT_QUARANTINE_TAG,
-                    main="all",
-                )
-            )
-
-            routed.all | "WriteAllDecisions" >> beam.io.WriteToText(
-                out_prefix("decisions"),
-                file_name_suffix=".jsonl",
-                shard_name_template="",
-            )
-            routed[RouteQ3SinkDoFn.COLD_ARCHIVE_TAG] | "WriteColdArchive" >> beam.io.WriteToText(
-                out_prefix("cold_dispute_archive"),
-                file_name_suffix=".jsonl",
-                shard_name_template="",
-            )
-            routed[RouteQ3SinkDoFn.HOT_WATCH_TAG] | "WriteHotWatch" >> beam.io.WriteToText(
-                out_prefix("hot_graph_watch"),
-                file_name_suffix=".jsonl",
-                shard_name_template="",
-            )
-            routed[RouteQ3SinkDoFn.HOT_QUARANTINE_TAG] | "WriteHotQuarantine" >> beam.io.WriteToText(
-                out_prefix("hot_graph_quarantine"),
-                file_name_suffix=".jsonl",
-                shard_name_template="",
-            )
-            parsed[ParseRawEventDoFn.DEAD_LETTER_TAG] | "WriteDeadLetter" >> beam.io.WriteToText(
-                out_prefix("dead_letter"),
-                file_name_suffix=".jsonl",
-                shard_name_template="",
+            _build_fraud_pipeline(
+                p,
+                raw_lines=raw_lines,
+                args=args,
+                run_key=run_key,
+                is_streaming=is_streaming,
+                out_prefix=out_prefix,
+                sinks_prefix=sinks_prefix,
             )
 
         summary: dict[str, Any] = {
             "output_dir": str(args.output_dir),
+            "sinks_dir": str(args.sinks_dir) if args.sinks_dir else None,
             "runner": args.runner,
             "region": args.region,
             "use_public_ips": bool(args.use_public_ips),
         }
         if not str(args.output_dir).startswith("gs://"):
             decisions_file = out_dir / "decisions.jsonl"
-            summary["decisions_count"] = (
-                len(decisions_file.read_text(encoding="utf-8").splitlines())
-                if decisions_file.exists()
-                else 0
-            )
+            if decisions_file.exists():
+                summary["decisions_count"] = len(
+                    [ln for ln in decisions_file.read_text(encoding="utf-8").splitlines() if ln.strip()]
+                )
+            else:
+                sharded = sorted(out_dir.glob("decisions*.jsonl"))
+                summary["decisions_count"] = sum(
+                    len([ln for ln in f.read_text(encoding="utf-8").splitlines() if ln.strip()])
+                    for f in sharded
+                )
         return summary
     finally:
-        _RUNTIME_QUARANTINE_STORES.pop(run_key, None)
-        _RUNTIME_POLICY_ENGINES.pop(run_key, None)
+        with _RUNTIME_REGISTRY_LOCK:
+            _RUNTIME_QUARANTINE_STORES.pop(run_key, None)
+            _RUNTIME_POLICY_ENGINES.pop(run_key, None)
 
 
 def main(argv: Optional[Sequence[str]] = None) -> None:

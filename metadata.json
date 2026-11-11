@@ -1,0 +1,106 @@
+{
+  "name": "Real-Time Behavioral Fraud Detection Pipeline",
+  "description": "Stateful Cloud Dataflow Flex Template executing 5-minute device_id session windows, composite key permutations, HOT_GRAPH_QUARANTINE feedback lookup, in-worker LightGBM CPU fast-path triage, and private PSC smart-path routing to single-step DiffusionGemma 4-slot unmasking.",
+  "streaming": true,
+  "supportsAtLeastOnce": true,
+  "supportsExactlyOnce": true,
+  "defaultStreamingMode": "EXACTLY_ONCE",
+  "sdkInfo": {
+    "language": "PYTHON"
+  },
+  "parameters": [
+    {
+      "name": "input_file",
+      "label": "Input NDJSON File Pattern",
+      "helpText": "Optional GCS or local NDJSON/JSONL file pattern for bounded batch execution (e.g., gs://bucket/events/*.jsonl). Provide either input_file or input_subscription.",
+      "paramType": "GCS_READ_FILE",
+      "isOptional": true,
+      "regexes": [
+        "^(gs://[^ \\t\\n\\r]+|/[^/ \\t\\n\\r][^ \\t\\n\\r]*|[^/ \\t\\n\\r:][^ \\t\\n\\r:]*\\.(json|jsonl|ndjson))$"
+      ]
+    },
+    {
+      "name": "input_subscription",
+      "label": "Input Pub/Sub Subscription",
+      "helpText": "Optional Pub/Sub subscription for streaming execution in projects/<project>/subscriptions/<subscription> format.",
+      "paramType": "PUBSUB_SUBSCRIPTION",
+      "isOptional": true,
+      "regexes": [
+        "^projects/[a-z0-9-]+/subscriptions/[A-Za-z0-9._~+%\\-]+$"
+      ]
+    },
+    {
+      "name": "output_dir",
+      "label": "Output Directory / Prefix",
+      "helpText": "Required GCS URI prefix or output directory for scored decision artifacts (decisions, cold_dispute_archive, hot_graph_watch, hot_graph_quarantine).",
+      "paramType": "GCS_WRITE_FOLDER",
+      "isOptional": false,
+      "regexes": [
+        "^(gs://[^ \\t\\n\\r]+|/[^/ \\t\\n\\r][^ \\t\\n\\r]*)$"
+      ]
+    },
+    {
+      "name": "region",
+      "label": "GCP Region",
+      "helpText": "Same-region co-location enforcement for Dataflow workers and private Vertex AI PSC endpoints (must be us-central1).",
+      "paramType": "TEXT",
+      "defaultValue": "us-central1",
+      "isOptional": true,
+      "regexes": [
+        "^us-central1$"
+      ]
+    },
+    {
+      "name": "subnetwork",
+      "label": "VPC Subnetwork",
+      "helpText": "VPC subnetwork with Private Google Access enabled for private PSC routing (regions/us-central1/subnetworks/<subnet> or full Compute subnetwork URL).",
+      "paramType": "TEXT",
+      "isOptional": true,
+      "regexes": [
+        "^(regions/us-central1/subnetworks/[a-z][a-z0-9-]*|https://www\\.googleapis\\.com/compute/v1/projects/[a-z][a-z0-9-]+/regions/us-central1/subnetworks/[a-z][a-z0-9-]+|[a-z][a-z0-9-]{1,62})$"
+      ]
+    },
+    {
+      "name": "use_public_ips",
+      "label": "Use Public IPs (usePublicIps)",
+      "helpText": "Enforces private IP / PSC worker networking (usePublicIps). Must remain false in production/demo deployments.",
+      "paramType": "BOOLEAN",
+      "defaultValue": "false",
+      "isOptional": true,
+      "regexes": [
+        "^false$"
+      ]
+    },
+    {
+      "name": "diffusion_gemma_endpoint",
+      "label": "DiffusionGemma Private PSC Endpoint",
+      "helpText": "Optional Private Service Connect (PSC) internal endpoint URL or Vertex AI private endpoint resource for nvidia/diffusiongemma-26B-A4B-it-NVFP4 in us-central1. Leave unset to use the $0 local deterministic harness.",
+      "paramType": "TEXT",
+      "isOptional": true,
+      "regexes": [
+        "^(https?://((10\\.(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])|172\\.(1[6-9]|2[0-9]|3[0-1])|192\\.168)(\\.(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])){2}|127\\.0\\.0\\.1|localhost|[a-zA-Z0-9-]+(\\.[a-zA-Z0-9-]+)*\\.(psc|p\\.googleapis\\.com))(:(6553[0-5]|655[0-2][0-9]|65[0-4][0-9]{2}|6[0-4][0-9]{3}|[1-5][0-9]{4}|[1-9][0-9]{0,3}))?(/[^ \\t\\n\\r]*)?|projects/[a-zA-Z0-9-]+/locations/us-central1/endpoints/[a-zA-Z0-9_-]+(:predict)?)$"
+      ]
+    },
+    {
+      "name": "lgbm_model_path",
+      "label": "LightGBM Model Artifact Path",
+      "helpText": "Path inside the container (or gs:// URI) to the trained LightGBM CPU triage booster artifact (<50 MB).",
+      "paramType": "TEXT",
+      "defaultValue": "/template/models/artifacts/lgbm_fraud_triage.txt",
+      "isOptional": true,
+      "regexes": [
+        "^(/template/|gs://)[^ \\t\\n\\r]+$"
+      ]
+    },
+    {
+      "name": "policy_rules_file",
+      "label": "Zero-Day Policy Rules File",
+      "helpText": "Optional path or GCS URI to initial Zero-Day natural-language policy rules JSON file.",
+      "paramType": "TEXT",
+      "isOptional": true,
+      "regexes": [
+        "^(gs://[^ \\t\\n\\r]+|/[^/ \\t\\n\\r][^ \\t\\n\\r]*)$"
+      ]
+    }
+  ]
+}

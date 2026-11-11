@@ -18,7 +18,7 @@
       formatType: "latency_pair",
       p1Label: "p50",
       p2Label: "p99",
-      isWarn: (m) => m.value > 1.2 || (m.secondary_value !== null && m.secondary_value !== undefined && m.secondary_value > 2.0),
+      isWarn: (m) => Number(m.value) > 1.2 || (!isMissingValue(m.secondary_value) && Number(m.secondary_value) > 2.0),
     },
     {
       kpi_id: 2,
@@ -29,7 +29,7 @@
       formatType: "latency_pair",
       p1Label: "p50",
       p2Label: "p99",
-      isWarn: (m) => m.value > 11.0 || (m.secondary_value !== null && m.secondary_value !== undefined && m.secondary_value > 16.0),
+      isWarn: (m) => Number(m.value) > 11.0 || (!isMissingValue(m.secondary_value) && Number(m.secondary_value) > 16.0),
     },
     {
       kpi_id: 3,
@@ -40,7 +40,7 @@
       formatType: "latency_pair",
       p1Label: "p95",
       p2Label: "p99",
-      isWarn: (m) => m.value > 5.0 || (m.secondary_value !== null && m.secondary_value !== undefined && m.secondary_value >= 17.0),
+      isWarn: (m) => Number(m.value) > 5.0 || (!isMissingValue(m.secondary_value) && Number(m.secondary_value) >= 17.0),
     },
     {
       kpi_id: 4,
@@ -355,8 +355,8 @@
         event.canonical_payload.in_worker_lgbm_triage) ||
       {};
     const slots = (event && event.decision_slots) || {};
-    const pFraud = Number(triage.p_fraud_score);
-    const hasScore = Number.isFinite(pFraud);
+    const hasScore = !isMissingValue(triage.p_fraud_score);
+    const pFraud = hasScore ? Number(triage.p_fraud_score) : NaN;
     const cpuOffloaded = Boolean(event && event.cpu_offloaded);
     const quarantineHit = Boolean(event && event.quarantine_hit);
     const q1 = String(slots.q1 || "");
@@ -418,13 +418,7 @@
   }
 
   function computeKpiStatus(metric, def) {
-    if (
-      !metric ||
-      metric.value === null ||
-      metric.value === undefined ||
-      !Number.isFinite(Number(metric.value)) ||
-      metric.sample_count === 0
-    ) {
+    if (!metric || isMissingValue(metric.value) || metric.sample_count === 0) {
       return { status: "pending", label: "N/A", pillClass: "pill pill-pending" };
     }
     if (metric.passing === false) {
@@ -437,12 +431,7 @@
   }
 
   function formatKpi4Value(metric) {
-    if (
-      !metric ||
-      metric.value === null ||
-      metric.value === undefined ||
-      !Number.isFinite(Number(metric.value))
-    ) {
+    if (!metric || isMissingValue(metric.value) || metric.sample_count === 0) {
       return "--";
     }
     const v = Number(metric.value);
@@ -454,22 +443,13 @@
   }
 
   function formatKpiValue(metric, def) {
-    if (
-      !metric ||
-      metric.value === null ||
-      metric.value === undefined ||
-      !Number.isFinite(Number(metric.value)) ||
-      metric.sample_count === 0
-    ) {
+    if (!metric || isMissingValue(metric.value) || metric.sample_count === 0) {
       return { primary: "--", secondary: "" };
     }
     const v = Number(metric.value);
-    const sec =
-      metric.secondary_value !== null &&
-      metric.secondary_value !== undefined &&
-      Number.isFinite(Number(metric.secondary_value))
-        ? Number(metric.secondary_value)
-        : null;
+    const sec = !isMissingValue(metric.secondary_value)
+      ? Number(metric.secondary_value)
+      : null;
 
     if (def.formatType === "latency_pair") {
       return {
@@ -490,6 +470,26 @@
   // Network & Concurrency Layer
   // -------------------------------------------------------------------------
 
+  function isTransportOrServerError(err) {
+    if (!err) return false;
+    if (err.isNetworkError) return true;
+    return typeof err.status === "number" && err.status >= 500;
+  }
+
+  function formatConnectionError(err, fallbackPath = "") {
+    const path = (err && err.path) || fallbackPath;
+    if (err && typeof err.status === "number" && err.status >= 500) {
+      return `Backend error HTTP ${err.status}${path ? ` on ${path}` : ""}.`;
+    }
+    if (err && err.message && !err.status) {
+      return `Backend unreachable (${err.message}). Retrying...`;
+    }
+    if (err && typeof err.status === "number") {
+      return extractErrorDetail(err);
+    }
+    return "Backend unreachable. Retrying...";
+  }
+
   async function apiFetch(path, options = {}) {
     const url = `${API_BASE}${path}`;
     let res;
@@ -502,21 +502,11 @@
         ...options,
       });
     } catch (err) {
-      const msg =
-        err && err.message
-          ? `Backend unreachable (${err.message}). Retrying...`
-          : "Backend unreachable. Retrying...";
-      state.connectionError = msg;
-      renderConnectionBanner();
+      if (err && typeof err === "object") {
+        err.isNetworkError = true;
+        err.path = path;
+      }
       throw err;
-    }
-
-    if (res.status >= 500) {
-      state.connectionError = `Backend error HTTP ${res.status} on ${path}.`;
-      renderConnectionBanner();
-    } else if (state.connectionError) {
-      state.connectionError = null;
-      renderConnectionBanner();
     }
 
     let data = null;
@@ -531,6 +521,7 @@
       const err = new Error(`HTTP ${res.status}`);
       err.status = res.status;
       err.data = data;
+      err.path = path;
       throw err;
     }
     return data;
@@ -566,16 +557,23 @@
 
   async function _executeRefreshOnce() {
     const myEpoch = state.resetEpoch;
+    let optionalCycleError = null;
+    const catchOptional = (err) => {
+      if (!optionalCycleError && isTransportOrServerError(err)) {
+        optionalCycleError = err;
+      }
+      return null;
+    };
 
     try {
       const [healthRes, streamRes, recentRes, kpisRes, policiesRes, quarantineRes] =
         await Promise.all([
-          apiFetch("/health").catch(() => null),
-          apiFetch("/api/stream/status").catch(() => null),
+          apiFetch("/health").catch(catchOptional),
+          apiFetch("/api/stream/status").catch(catchOptional),
           apiFetch("/api/telemetry/recent?limit=50"),
           apiFetch("/api/kpis"),
-          apiFetch("/api/policies").catch(() => null),
-          apiFetch("/api/quarantine").catch(() => null),
+          apiFetch("/api/policies").catch(catchOptional),
+          apiFetch("/api/quarantine").catch(catchOptional),
         ]);
 
       if (myEpoch !== state.resetEpoch) {
@@ -646,10 +644,18 @@
         );
       }
 
+      state.connectionError = optionalCycleError
+        ? formatConnectionError(optionalCycleError)
+        : null;
       state.lastSyncEpochMs = Date.now();
       renderAll();
-    } catch (_err) {
-      // connectionError already surfaced via apiFetch
+    } catch (err) {
+      if (myEpoch !== state.resetEpoch) {
+        return;
+      }
+      state.connectionError = formatConnectionError(err);
+      renderConnectionBanner();
+      renderHeader();
     }
   }
 
@@ -703,14 +709,14 @@
   function renderHeader() {
     const healthBadge = $("health-status-badge");
     if (healthBadge) {
-      if (state.health) {
+      if (state.connectionError) {
+        healthBadge.textContent = "DISCONNECTED";
+        healthBadge.className = "pill pill-danger";
+      } else if (state.health) {
         const mode = state.health.mode || "local";
         const model = state.health.model_id || "DiffusionGemma";
         healthBadge.textContent = `ONLINE · ${mode} · ${model}`;
         healthBadge.className = "pill pill-ok";
-      } else if (state.connectionError) {
-        healthBadge.textContent = "DISCONNECTED";
-        healthBadge.className = "pill pill-danger";
       } else {
         healthBadge.textContent = "CONNECTING...";
         healthBadge.className = "pill pill-pending";
@@ -924,12 +930,13 @@
       outcomeBadge.className = outcome.badgeClass;
     }
 
-    const pFraud = Number(triage.p_fraud_score);
+    const hasScore = !isMissingValue(triage.p_fraud_score);
+    const pFraud = hasScore ? Number(triage.p_fraud_score) : NaN;
     if (scoreEl) {
-      scoreEl.textContent = Number.isFinite(pFraud) ? pFraud.toFixed(3) : "--";
+      scoreEl.textContent = hasScore ? pFraud.toFixed(3) : "--";
     }
     if (gaugeFill) {
-      const pct = Number.isFinite(pFraud)
+      const pct = hasScore
         ? Math.max(0, Math.min(100, pFraud * 100))
         : 0;
       gaugeFill.style.width = `${pct.toFixed(1)}%`;
@@ -988,16 +995,17 @@
     }
 
     if (latencySplitEl) {
-      const wMs = Number(latency.window_read_ms);
-      const qMs = Number(latency.quarantine_lookup_ms);
-      const lMs = Number(latency.lgbm_cpu_ms);
-      const pMs = Number(latency.psc_hop_ms);
-      const dMs = Number(latency.diffusion_unmask_ms);
-      const tMs = Number(latency.total_ms);
+      const toOptNum = (x) => (!isMissingValue(x) ? Number(x) : null);
+      const wMs = toOptNum(latency.window_read_ms);
+      const qMs = toOptNum(latency.quarantine_lookup_ms);
+      const lMs = toOptNum(latency.lgbm_cpu_ms);
+      const pMs = toOptNum(latency.psc_hop_ms);
+      const dMs = toOptNum(latency.diffusion_unmask_ms);
+      const tMs = toOptNum(latency.total_ms);
 
-      const scaleDenom = Number.isFinite(tMs) && tMs > 20 ? tMs : 20.0;
+      const scaleDenom = tMs !== null && tMs > 20 ? tMs : 20.0;
       const pctOf = (v) =>
-        Number.isFinite(v) && v > 0
+        v !== null && v > 0
           ? `${Math.min(100, (v / scaleDenom) * 100).toFixed(2)}%`
           : "0%";
 
@@ -1024,7 +1032,7 @@
         }),
       ]);
 
-      const slaPass = Number.isFinite(tMs) && tMs < 20.0;
+      const slaPass = tMs !== null && tMs < 20.0;
       const chips = createEl("div", { className: "latency-pills-grid" }, [
         createEl("span", {
           className: "metric-chip",
@@ -1427,33 +1435,34 @@
         return `${Math.min(100, Math.max(2, (Number(msVal) / 20.0) * 100)).toFixed(1)}%`;
       };
 
+      const hasK1 = Boolean(k1 && !isMissingValue(k1.value) && k1.sample_count !== 0);
+      const hasK2 = Boolean(k2 && !isMissingValue(k2.value) && k2.sample_count !== 0);
+      const hasK3 = Boolean(k3 && !isMissingValue(k3.value) && k3.sample_count !== 0);
+
       const rows = [
         {
           label: "CPU Fast-Path (KPI #1)",
           fillClass: "kpi-agg-fill-cpu",
-          val: k1 ? k1.value : null,
-          readout:
-            k1 && !isMissingValue(k1.value) && k1.sample_count > 0
-              ? `p50 ${formatMs(k1.value)} / p99 ${formatMs(k1.secondary_value)}`
-              : "-- / --",
+          val: hasK1 ? k1.value : null,
+          readout: hasK1
+            ? `p50 ${formatMs(k1.value)} / p99 ${formatMs(k1.secondary_value)}`
+            : "-- / --",
         },
         {
           label: "GPU Smart-Path (KPI #2)",
           fillClass: "kpi-agg-fill-gpu",
-          val: k2 ? k2.value : null,
-          readout:
-            k2 && !isMissingValue(k2.value) && k2.sample_count > 0
-              ? `p50 ${formatMs(k2.value)} / p99 ${formatMs(k2.secondary_value)}`
-              : "-- / --",
+          val: hasK2 ? k2.value : null,
+          readout: hasK2
+            ? `p50 ${formatMs(k2.value)} / p99 ${formatMs(k2.secondary_value)}`
+            : "-- / --",
         },
         {
           label: "Blended SLA (KPI #3)",
           fillClass: "kpi-agg-fill-blended",
-          val: k3 ? k3.secondary_value : null,
-          readout:
-            k3 && !isMissingValue(k3.value) && k3.sample_count > 0
-              ? `p95 ${formatMs(k3.value)} / p99 ${formatMs(k3.secondary_value)}`
-              : "-- / --",
+          val: hasK3 ? k3.secondary_value : null,
+          readout: hasK3
+            ? `p95 ${formatMs(k3.value)} / p99 ${formatMs(k3.secondary_value)}`
+            : "-- / --",
         },
       ];
 
@@ -1536,11 +1545,7 @@
       verBadge.textContent = `v${state.policyVersion}`;
     }
     if (ttlBadge) {
-      if (
-        state.lastPropagationTtlMs !== null &&
-        state.lastPropagationTtlMs !== undefined &&
-        Number.isFinite(Number(state.lastPropagationTtlMs))
-      ) {
+      if (!isMissingValue(state.lastPropagationTtlMs)) {
         ttlBadge.textContent = `propagation_ttl_ms: ${Number(
           state.lastPropagationTtlMs
         ).toFixed(2)} ms (< 5.0 s SLA)`;
@@ -1653,6 +1658,8 @@
   // Event Handlers & Actions
   // -------------------------------------------------------------------------
 
+  let policySubmitSeq = 0;
+
   async function handlePolicySubmit(evt) {
     if (evt && typeof evt.preventDefault === "function") {
       evt.preventDefault();
@@ -1681,6 +1688,8 @@
       body.action = actionSelect.value;
     }
 
+    const myEpoch = state.resetEpoch;
+    const mySubmitSeq = ++policySubmitSeq;
     state.policySubmitting = true;
     state.policyError = null;
     state.policySuccessMsg = null;
@@ -1691,6 +1700,9 @@
         method: "POST",
         body: JSON.stringify(body),
       });
+      if (myEpoch !== state.resetEpoch) {
+        return;
+      }
       const ttl =
         resp && resp.propagation_ttl_ms !== undefined
           ? Number(resp.propagation_ttl_ms)
@@ -1710,29 +1722,54 @@
       ruleInput.value = "";
       await refreshAll();
     } catch (err) {
+      if (myEpoch !== state.resetEpoch) {
+        return;
+      }
       state.policyError = extractErrorDetail(err);
+      if (isTransportOrServerError(err)) {
+        state.connectionError = formatConnectionError(err, "/api/policies");
+        renderConnectionBanner();
+        renderHeader();
+      }
     } finally {
-      state.policySubmitting = false;
-      renderPolicyEditor();
+      if (mySubmitSeq === policySubmitSeq) {
+        state.policySubmitting = false;
+        renderPolicyEditor();
+      }
     }
   }
 
   async function deletePolicy(policyId) {
     if (!policyId) return;
+    const myEpoch = state.resetEpoch;
+    const path = `/api/policies/${encodeURIComponent(policyId)}`;
     state.policyError = null;
     try {
-      await apiFetch(`/api/policies/${encodeURIComponent(policyId)}`, {
+      await apiFetch(path, {
         method: "DELETE",
       });
+      if (myEpoch !== state.resetEpoch) {
+        return;
+      }
       state.policySuccessMsg = `Policy ${policyId} deleted.`;
+      renderPolicyEditor();
       await refreshAll();
     } catch (err) {
+      if (myEpoch !== state.resetEpoch) {
+        return;
+      }
       state.policyError = extractErrorDetail(err);
       renderPolicyEditor();
+      if (isTransportOrServerError(err)) {
+        state.connectionError = formatConnectionError(err, path);
+        renderConnectionBanner();
+        renderHeader();
+      }
     }
   }
 
   async function triggerScenario(scenarioId, followup = false) {
+    const myEpoch = state.resetEpoch;
     const path = `/api/scenarios/${scenarioId}/trigger${
       followup ? "?followup=true" : ""
     }`;
@@ -1741,6 +1778,9 @@
 
     try {
       const data = await apiFetch(path, { method: "POST" });
+      if (myEpoch !== state.resetEpoch) {
+        return;
+      }
       if (data && typeof data === "object") {
         const count = data.events_processed ?? (data.decisions ? data.decisions.length : 0);
         const summary = data.summary || "Completed";
@@ -1757,8 +1797,16 @@
       }
       await refreshAll();
     } catch (err) {
+      if (myEpoch !== state.resetEpoch) {
+        return;
+      }
       state.lastScenarioFeedback = `Scenario #${scenarioId} failed: ${extractErrorDetail(err)}`;
       renderScenarioControls();
+      if (isTransportOrServerError(err)) {
+        state.connectionError = formatConnectionError(err, path);
+        renderConnectionBanner();
+        renderHeader();
+      }
     } finally {
       state.activeScenarioRequests = Math.max(0, state.activeScenarioRequests - 1);
       renderScenarioControls();
@@ -1766,6 +1814,7 @@
   }
 
   async function startStream() {
+    const myEpoch = state.resetEpoch;
     const epsInput = $("stream-eps-input");
     let eps = epsInput ? Number(epsInput.value) : state.streamEps;
     if (!Number.isFinite(eps)) eps = 20;
@@ -1778,34 +1827,66 @@
         method: "POST",
         body: JSON.stringify({ eps }),
       });
+      if (myEpoch !== state.resetEpoch) {
+        return;
+      }
       state.streamRunning = true;
       await refreshAll();
       scheduleNextPoll();
     } catch (err) {
-      state.connectionError = extractErrorDetail(err);
+      if (myEpoch !== state.resetEpoch) {
+        return;
+      }
+      state.connectionError = formatConnectionError(err, "/api/stream/start");
       renderConnectionBanner();
+      renderHeader();
     }
   }
 
   async function stopStream() {
+    const myEpoch = state.resetEpoch;
     try {
       await apiFetch("/api/stream/stop", { method: "POST" });
+      if (myEpoch !== state.resetEpoch) {
+        return;
+      }
       state.streamRunning = false;
       await refreshAll();
       scheduleNextPoll();
     } catch (err) {
-      state.connectionError = extractErrorDetail(err);
+      if (myEpoch !== state.resetEpoch) {
+        return;
+      }
+      state.connectionError = formatConnectionError(err, "/api/stream/stop");
       renderConnectionBanner();
+      renderHeader();
     }
   }
 
   async function resetAll() {
     state.resetEpoch += 1;
+    const myResetEpoch = state.resetEpoch;
+    if (state.pollTimerId !== null) {
+      clearTimeout(state.pollTimerId);
+      state.pollTimerId = null;
+    }
     try {
       await apiFetch("/api/reset", { method: "POST" });
+      if (myResetEpoch !== state.resetEpoch) {
+        return;
+      }
+      state.resetEpoch += 1;
+      policySubmitSeq += 1;
+      state.connectionError = null;
       state.recentEvents = [];
       state.selectedEventId = null;
       state.autoFollowLatest = true;
+      state.kpiSnapshot = null;
+      state.policies = [];
+      state.policyVersion = 0;
+      state.streamRunning = false;
+      state.lastPropagationTtlMs = null;
+      state.policySubmitting = false;
       state.lastScenarioFeedback = null;
       state.policyError = null;
       state.policySuccessMsg = null;
@@ -1813,9 +1894,15 @@
       state.quarantineDeviceIds = new Set();
       renderAll();
       await refreshAll();
+      scheduleNextPoll();
     } catch (err) {
-      state.connectionError = extractErrorDetail(err);
+      if (myResetEpoch !== state.resetEpoch) {
+        return;
+      }
+      state.connectionError = formatConnectionError(err, "/api/reset");
       renderConnectionBanner();
+      renderHeader();
+      scheduleNextPoll();
     }
   }
 

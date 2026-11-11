@@ -6,7 +6,7 @@ import threading
 import time
 from typing import Iterable, Literal, Optional
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, computed_field
 
 from fraud_platform.schemas import RiskSeverityTier, StorageRouting, TaxonomyCode
 
@@ -29,6 +29,12 @@ class QuarantineEntry(BaseModel):
     updated_at_epoch_ms: int
     expires_at_epoch_ms: Optional[int] = None
     hit_count: int = 0
+
+    @computed_field  # type: ignore[prop-decorator]
+    @property
+    def device_id(self) -> Optional[str]:
+        """Return device_id for device-scoped entries, else None."""
+        return self.entity_id if self.entity_type == "device" else None
 
 
 def _now_epoch_ms() -> int:
@@ -105,7 +111,7 @@ class HotGraphQuarantineStore:
                 entry = self._get_active_entry_unlocked(key, now_ms)
                 if entry is not None and entry.status == StorageRouting.HOT_GRAPH_QUARANTINE:
                     entry.hit_count += 1
-                    return entry
+                    return entry.model_copy(deep=True)
             return None
 
     def is_watched(
@@ -128,7 +134,7 @@ class HotGraphQuarantineStore:
             for key in candidate_keys:
                 entry = self._get_active_entry_unlocked(key, now_ms)
                 if entry is not None and entry.status == StorageRouting.HOT_GRAPH_WATCH:
-                    return entry
+                    return entry.model_copy(deep=True)
             return None
 
     def _upsert_entry_unlocked(

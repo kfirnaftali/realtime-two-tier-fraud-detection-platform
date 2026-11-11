@@ -123,7 +123,7 @@ class TransactionContext(BaseModel):
 
     model_config = ConfigDict(populate_by_name=True, extra="ignore")
 
-    amount_usd: float = Field(ge=0.0)
+    amount_usd: float = Field(ge=0.0, allow_inf_nan=False)
     category: str = Field(default="RETAIL", min_length=1)
     card_bin: str = Field(min_length=6, max_length=8, pattern=r"^\d{6,8}$")
     cvv_match: bool = True
@@ -164,9 +164,9 @@ class BehavioralBiometrics(BaseModel):
     model_config = ConfigDict(populate_by_name=True, extra="ignore")
 
     form_fill_duration_ms: int = Field(ge=0)
-    mouse_movement_entropy: float = Field(ge=0.0, le=1.0)
+    mouse_movement_entropy: float = Field(ge=0.0, le=1.0, allow_inf_nan=False)
     scroll_count: int = Field(default=0, ge=0)
-    typing_cadence_wpm: float = Field(default=0.0, ge=0.0)
+    typing_cadence_wpm: float = Field(default=0.0, ge=0.0, allow_inf_nan=False)
     cc_field_input_method: str = Field(
         default="TYPED_NATURAL",
         min_length=1,

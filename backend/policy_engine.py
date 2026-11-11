@@ -3,14 +3,22 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import threading
 import time
 import uuid
+import weakref
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Mapping, Optional, Protocol, Sequence
+from typing import Any, Callable, Iterator, Mapping, Optional, Protocol, Sequence
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX fallback
+    fcntl = None  # type: ignore[assignment]
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -334,6 +342,9 @@ class ConditionLeaf:
                 needle = str(expected).lower() if op == "icontains" else str(expected)
                 items = [str(x).lower() if op == "icontains" else str(x) for x in actual]
                 return any(needle in item for item in items)
+            if op == "startswith":
+                needle = str(expected).lower()
+                return any(str(x).lower().startswith(needle) for x in actual)
             actual = len(actual)
 
         if spec.value_type == "str_upper":
@@ -412,7 +423,7 @@ class OrNode:
 
 _ACTION_PATTERNS: tuple[tuple[re.Pattern[str], InlineAction], ...] = (
     (re.compile(r"\b(?:block_and_lock|block\s+and\s+lock|hard\s+block|block|deny|reject|lock)\b", re.I), InlineAction.BLOCK_AND_LOCK),
-    (re.compile(r"\b(?:manual_review|manual\s+review|analyst\s+review|escalate|hold|review)\b", re.I), InlineAction.MANUAL_REVIEW),
+    (re.compile(r"\b(?:manual_review|manual\s+review|analyst\s+review|escalate|hold|review|flag)\b", re.I), InlineAction.MANUAL_REVIEW),
     (re.compile(r"\b(?:step_up_3ds_bio|step[- ]up(?:\s+3ds(?:\s+bio)?)?|3ds|passkey|biometric|challenge|mfa)\b", re.I), InlineAction.STEP_UP_3DS_BIO),
     (re.compile(r"\b(?:approve|allow|permit|rescue|whitelist)\b", re.I), InlineAction.APPROVE),
 )
@@ -431,50 +442,87 @@ _STORAGE_PATTERNS: tuple[tuple[re.Pattern[str], StorageRouting], ...] = (
 )
 
 _LEADING_DIRECTIVE_RE = re.compile(
-    r"^\s*(?:require|send\s+to|route\s+to|trigger|enforce|apply|set)?\s*"
+    r"^\s*(?:(?:require|send\s+to|route\s+to|trigger|enforce|apply|set)\b\s*)?"
     r"(?:block_and_lock|block\s+and\s+lock|hard\s+block|block|deny|reject|lock|"
-    r"manual_review|manual\s+review|analyst\s+review|escalate|hold|review|"
+    r"manual_review|manual\s+review|analyst\s+review|escalate|hold|review|flag|"
     r"step_up_3ds_bio|step[- ]up(?:\s+3ds(?:\s+bio)?)?|3ds|passkey|biometric|challenge|mfa|"
-    r"approve|allow|permit|rescue|whitelist)"
-    r"(?:\s+(?:all|any|transactions|orders|checkouts|events))?\s*(?:when|if|where|with|for|on|:)?\s*",
+    r"approve|allow|permit|rescue|whitelist)\b"
+    r"(?:\s+(?:all|any|transactions?|orders?|purchases?|checkouts?|events?|attempts?)\b)?"
+    r"(?:\s*(?:\b(?:when|if|where|with|for|on)\b|:))?\s*",
+    re.I,
+)
+_LEADING_MODIFIER_RE = re.compile(
+    r"^\s*(?:(?:and|,)\s+)?(?:(?:send\s+to|route\s+to|put\s+in|add\s+to|mark(?:\s+as)?|flag\s+as|set(?:\s+severity)?(?:\s+to)?|as)\s+)?"
+    r"(?:hot_graph_quarantine|quarantine|hot_graph_watch|watch|cold_dispute_archive|cold\s+archive|archive|"
+    r"critical|high|medium|low)\b"
+    r"(?:\s+(?:all|any|transactions?|orders?|purchases?|checkouts?|events?|attempts?)\b)?"
+    r"(?:\s*(?:\b(?:when|if|where|with|for|on)\b|:))?\s*",
     re.I,
 )
 _TRAILING_DIRECTIVE_RE = re.compile(
-    r"\s*(?:then|,)?\s*(?:and\s+)?(?:require|send\s+to|route\s+to|trigger|enforce)?\s*"
-    r"(?:block_and_lock|block\s+and\s+lock|hard\s+block|block|deny|reject|lock|"
-    r"manual_review|manual\s+review|analyst\s+review|escalate|hold|review|"
+    r"(?:\s*(?:(?:then|,)\s*)?\band\b\s+|\s*(?:then|,)\s*|\s+)"
+    r"(?:(?:require|send\s+to|route\s+to|put\s+in|add\s+to|mark(?:\s+as)?|flag\s+as|set(?:\s+severity)?(?:\s+to)?|trigger|enforce)\b\s*)?"
+    r"\b(?:block_and_lock|block\s+and\s+lock|hard\s+block|block|deny|reject|lock|"
+    r"manual_review|manual\s+review|analyst\s+review|escalate|hold|review|flag|"
     r"step_up_3ds_bio|step[- ]up(?:\s+3ds(?:\s+bio)?)?|3ds|passkey|biometric|challenge|mfa|"
-    r"approve|allow|permit|rescue|whitelist)\s*$",
+    r"approve|allow|permit|rescue|whitelist|"
+    r"hot_graph_quarantine|quarantine|hot_graph_watch|watch|cold_dispute_archive|cold\s+archive|archive|"
+    r"critical|high|medium|low)\s*$",
     re.I,
 )
+_PRECEDED_BY_OPERATOR_RE = re.compile(
+    r"(?:==|!=|>=|<=|>|<|=|\bis(?:\s+not)?|\bequals|\bi?contains|\bstarts\s+with)\s*$",
+    re.I,
+)
+
+
+def _strip_directive_clauses(stripped: str) -> str:
+    """Strip leading and trailing NL action/storage/severity directives safely."""
+    cond = _LEADING_MODIFIER_RE.sub("", stripped)
+    cond = _LEADING_DIRECTIVE_RE.sub("", cond)
+    for _ in range(4):
+        updated = _LEADING_MODIFIER_RE.sub("", cond)
+        if updated == cond:
+            break
+        cond = updated
+    for _ in range(4):
+        m = _TRAILING_DIRECTIVE_RE.search(cond)
+        if m is None:
+            break
+        prefix = cond[: m.start()]
+        if _PRECEDED_BY_OPERATOR_RE.search(prefix):
+            break
+        cond = prefix
+    cond = cond.strip()
+    return cond if cond else stripped
 
 # Explicit expression matcher: <field> <op> <value>
 _EXPLICIT_EXPR_RE = re.compile(
     r"(?P<field>[A-Za-z][A-Za-z0-9_#]*)\s*"
     r"(?P<op>==|!=|>=|<=|>|<|=|\bnot\s+in\b|\bin\b|\bis\s+not\b|\bis\b|\bcontains\b|\bicontains\b|\bstarts\s+with\b|\bequals\b)\s*"
-    r"(?P<val>\[[^\]]*\]|\"[^\"]*\"|'[^']*'|\$?\s*-?\d+(?:\.\d+)?\s*(?:ms|s|sec|seconds|%)?|[A-Za-z0-9_.:/\-#]+)",
+    r"(?P<val>\[[^\]]*\]|\"[^\"]*\"|'[^']*'|\$?\s*-?\d+(?:\.\d+)?\s*(?:milliseconds?|millis|ms|seconds?|sec|s|usd|dollars?|%)?|[A-Za-z0-9_.:/\-#]+)",
     re.I,
 )
 
 # NL comparative patterns
 _NL_AMOUNT_OVER_RE = re.compile(
-    r"(?:(?:amount_usd|amount|order|purchase|transaction|txn)\s+)?(?:over|above|greater\s+than|more\s+than|exceeding)\s*\$?\s*(\d+(?:\.\d+)?)",
+    r"(?:(?:amount_usd|amount|orders?|purchases?|transactions?|txns?)\s+)?(?:over|above|greater\s+than|more\s+than|exceeding)\s*\$?\s*(\d+(?:\.\d+)?)(?:\s*(?:usd|dollars?))?\b",
     re.I,
 )
 _NL_AMOUNT_UNDER_RE = re.compile(
-    r"(?:(?:amount_usd|amount|order|purchase|transaction|txn)\s+)?(?:under|below|less\s+than)\s*\$?\s*(\d+(?:\.\d+)?)",
+    r"(?:(?:amount_usd|amount|orders?|purchases?|transactions?|txns?)\s+)?(?:under|below|less\s+than)\s*\$?\s*(\d+(?:\.\d+)?)(?:\s*(?:usd|dollars?))?\b",
     re.I,
 )
 _NL_AMOUNT_BETWEEN_RE = re.compile(
-    r"between\s*\$?\s*(\d+(?:\.\d+)?)\s*(?:and|to|-)\s*\$?\s*(\d+(?:\.\d+)?)",
+    r"between\s*\$?\s*(\d+(?:\.\d+)?)(?:\s*(?:usd|dollars?))?\s*(?:and|to|-)\s*\$?\s*(\d+(?:\.\d+)?)(?:\s*(?:usd|dollars?))?\b",
     re.I,
 )
 _NL_FORM_FILL_UNDER_RE = re.compile(
-    r"form\s+fill(?:\s+duration)?\s*(?:under|below|less\s+than|<)\s*(\d+(?:\.\d+)?)\s*(ms|s|sec|seconds)?",
+    r"form\s+fill(?:\s+duration)?\s*(?:under|below|less\s+than|<)\s*(\d+(?:\.\d+)?)\s*(milliseconds?|millis|ms|seconds?|sec|s)?\b",
     re.I,
 )
 _NL_FORM_FILL_OVER_RE = re.compile(
-    r"form\s+fill(?:\s+duration)?\s*(?:over|above|greater\s+than|more\s+than|>)\s*(\d+(?:\.\d+)?)\s*(ms|s|sec|seconds)?",
+    r"form\s+fill(?:\s+duration)?\s*(?:over|above|greater\s+than|more\s+than|>)\s*(\d+(?:\.\d+)?)\s*(milliseconds?|millis|ms|seconds?|sec|s)?\b",
     re.I,
 )
 _NL_BIN_RE = re.compile(r"\bbin[:\s]+(\d{6,8})\b", re.I)
@@ -482,8 +530,8 @@ _NL_ASN_RE = re.compile(r"\bAS(\d{2,8})\b", re.I)
 
 _NL_PHRASE_RULES: tuple[tuple[re.Pattern[str], Callable[[re.Match[str]], RuleNode]], ...] = (
     (_NL_AMOUNT_BETWEEN_RE, lambda m: AndNode((
-        ConditionLeaf("amount_usd", "ge", float(m.group(1)), m.group(0)),
-        ConditionLeaf("amount_usd", "le", float(m.group(2)), m.group(0)),
+        ConditionLeaf("amount_usd", "ge", _require_finite_float(float(m.group(1)), m.group(1)), m.group(0)),
+        ConditionLeaf("amount_usd", "le", _require_finite_float(float(m.group(2)), m.group(2)), m.group(0)),
     ))),
     (_NL_FORM_FILL_UNDER_RE, lambda m: ConditionLeaf(
         "form_fill_duration_ms",
@@ -497,8 +545,8 @@ _NL_PHRASE_RULES: tuple[tuple[re.Pattern[str], Callable[[re.Match[str]], RuleNod
         _parse_duration_ms(m.group(1), m.group(2)),
         m.group(0),
     )),
-    (_NL_AMOUNT_OVER_RE, lambda m: ConditionLeaf("amount_usd", "gt", float(m.group(1)), m.group(0))),
-    (_NL_AMOUNT_UNDER_RE, lambda m: ConditionLeaf("amount_usd", "lt", float(m.group(1)), m.group(0))),
+    (_NL_AMOUNT_OVER_RE, lambda m: ConditionLeaf("amount_usd", "gt", _require_finite_float(float(m.group(1)), m.group(1)), m.group(0))),
+    (_NL_AMOUNT_UNDER_RE, lambda m: ConditionLeaf("amount_usd", "lt", _require_finite_float(float(m.group(1)), m.group(1)), m.group(0))),
     (_NL_BIN_RE, lambda m: ConditionLeaf("card_bin", "eq", m.group(1), m.group(0))),
     (_NL_ASN_RE, lambda m: ConditionLeaf("asn", "eq", f"AS{m.group(1)}", m.group(0))),
     # Categories
@@ -562,23 +610,70 @@ _BOOL_OP_AND_RE = re.compile(r"\bAND\b", re.I)
 _BOOL_OP_OR_RE = re.compile(r"\bOR\b", re.I)
 _BOOL_OP_NOT_RE = re.compile(r"\bNOT\b", re.I)
 _STOPWORD_RE = re.compile(
-    r"\b(?:all|from|ips?|transactions?|orders?|checkouts?|events?|devices?|users?|"
+    r"\b(?:all|from|ips?|transactions?|orders?|purchases?|attempts?|checkouts?|events?|devices?|users?|"
     r"that|have|has|is|are|was|were|using|via|on|the|a|an|any|detected|at|to|for|of|in|"
     r"when|if|where|with|and|or|require|send|route|trigger|enforce|apply|set|then|"
     r"quarantine|watch|archive|critical|high|medium|low)\b",
     re.I,
 )
-_UNKNOWN_IDENT_RE = re.compile(
-    r"\b(?:[a-z][a-z0-9]*(?:_[a-z0-9]+)+|[a-z0-9_]+#[a-z0-9_]+)\b",
-    re.I,
-)
+
+
+def _require_finite_float(num: float, raw_context: str) -> float:
+    if not math.isfinite(num):
+        raise ValueError(f"Non-finite numeric literal not allowed: {raw_context!r}")
+    return num
 
 
 def _parse_duration_ms(num_str: str, unit: Optional[str]) -> int:
-    val = float(num_str)
-    if unit and unit.lower() in {"s", "sec", "seconds"}:
-        return int(round(val * 1000.0))
+    val = _require_finite_float(float(num_str), num_str)
+    if unit and unit.lower() in {"s", "sec", "second", "seconds"}:
+        val = _require_finite_float(val * 1000.0, f"{num_str}{unit}")
     return int(round(val))
+
+
+def _coerce_numeric_scalar(text: str, value_type: str, raw_val: str) -> int | float:
+    cleaned = text.lstrip("$").strip()
+    low_c = cleaned.lower()
+    is_pct = cleaned.endswith("%")
+    if is_pct:
+        num = float(cleaned[:-1].strip()) / 100.0
+    elif low_c.endswith("milliseconds"):
+        num = float(cleaned[:-12].strip())
+    elif low_c.endswith("millisecond"):
+        num = float(cleaned[:-11].strip())
+    elif low_c.endswith("millis"):
+        num = float(cleaned[:-6].strip())
+    elif low_c.endswith("ms"):
+        num = float(cleaned[:-2].strip())
+    elif low_c.endswith("seconds"):
+        num = float(cleaned[:-7].strip()) * 1000.0
+    elif low_c.endswith("second"):
+        num = float(cleaned[:-6].strip()) * 1000.0
+    elif low_c.endswith("sec"):
+        num = float(cleaned[:-3].strip()) * 1000.0
+    elif low_c.endswith("s") and not low_c.endswith("us"):
+        num = float(cleaned[:-1].strip()) * 1000.0
+    elif low_c.endswith("dollars"):
+        num = float(cleaned[:-7].strip())
+    elif low_c.endswith("dollar"):
+        num = float(cleaned[:-6].strip())
+    elif low_c.endswith("usd"):
+        num = float(cleaned[:-3].strip())
+    else:
+        num = float(cleaned)
+    _require_finite_float(num, raw_val)
+    if value_type in {"int", "str_list"} and not is_pct:
+        return int(round(num))
+    return float(num)
+
+
+def _coerce_bool_scalar(text: str, raw_val: str) -> bool:
+    low = text.strip().lower()
+    if low in {"true", "1", "yes"}:
+        return True
+    if low in {"false", "0", "no"}:
+        return False
+    raise ValueError(f"Expected boolean literal, got {raw_val!r}")
 
 
 def _coerce_literal(raw_val: str, value_type: str, op: str) -> Any:
@@ -590,10 +685,10 @@ def _coerce_literal(raw_val: str, value_type: str, op: str) -> Any:
         parts = [p.strip().strip("\"'") for p in inner.split(",") if p.strip()]
         if not parts:
             raise ValueError(f"Empty list literal in operator {op}: {raw_val!r}")
-        if value_type == "int":
-            return tuple(int(float(p)) for p in parts)
-        if value_type == "float":
-            return tuple(float(p) for p in parts)
+        if value_type in {"int", "float", "str_list"}:
+            return tuple(_coerce_numeric_scalar(p, value_type, raw_val) for p in parts)
+        if value_type == "bool":
+            return tuple(_coerce_bool_scalar(p, raw_val) for p in parts)
         if value_type == "str_upper":
             return tuple(p.upper() for p in parts)
         return tuple(parts)
@@ -603,32 +698,16 @@ def _coerce_literal(raw_val: str, value_type: str, op: str) -> Any:
     ):
         text = text[1:-1]
 
+    if value_type == "str_list" and op in {"contains", "icontains", "startswith"}:
+        if not text:
+            raise ValueError(f"Empty string literal for str_list {op}: {raw_val!r}")
+        return text
+
     if value_type == "bool":
-        low = text.lower()
-        if low in {"true", "1", "yes"}:
-            return True
-        if low in {"false", "0", "no"}:
-            return False
-        raise ValueError(f"Expected boolean literal, got {raw_val!r}")
+        return _coerce_bool_scalar(text, raw_val)
 
     if value_type in {"int", "float", "str_list"}:
-        cleaned = text.lstrip("$").strip()
-        is_pct = cleaned.endswith("%")
-        if is_pct:
-            num = float(cleaned[:-1].strip()) / 100.0
-        elif cleaned.lower().endswith("ms"):
-            num = float(cleaned[:-2].strip())
-        elif cleaned.lower().endswith("sec"):
-            num = float(cleaned[:-3].strip()) * 1000.0
-        elif cleaned.lower().endswith("seconds"):
-            num = float(cleaned[:-7].strip()) * 1000.0
-        elif cleaned.lower().endswith("s") and not cleaned.lower().endswith("us"):
-            num = float(cleaned[:-1].strip()) * 1000.0
-        else:
-            num = float(cleaned)
-        if value_type in {"int", "str_list"} and not is_pct:
-            return int(round(num))
-        return float(num)
+        return _coerce_numeric_scalar(text, value_type, raw_val)
 
     if value_type == "str_upper":
         return text.upper()
@@ -730,7 +809,7 @@ def _tokenize_condition(cond_text: str) -> list[_Tok]:
         if matched_nl:
             continue
 
-        # 4. Standalone boolean field name (e.g. "paste_detected_on_cc and amount > 100")
+        # 4. Standalone boolean field name or strict grammatical stopword allowlist
         m_ident = re.match(r"[A-Za-z][A-Za-z0-9_#]*", cond_text[pos:])
         if m_ident is not None:
             word = m_ident.group(0)
@@ -744,18 +823,14 @@ def _tokenize_condition(cond_text: str) -> list[_Tok]:
             if _STOPWORD_RE.fullmatch(word):
                 pos += m_ident.end()
                 continue
-            if _UNKNOWN_IDENT_RE.fullmatch(word):
-                raise ValueError(f"Unknown policy field or identifier: {word!r}")
-            # Plain single English word (like "with", "items", etc.): skip if harmless,
-            # but reject leftover comparison operators around it later.
-            pos += m_ident.end()
-            continue
+            raise ValueError(f"Unsupported policy term or unknown field: {word!r}")
 
-        # 5. Reject stray comparison symbols
+        # 5. Allow only trailing/standalone sentence '.', reject all other unexpected chars
         ch = cond_text[pos]
-        if ch in {"=", ">", "<", "!", "[", "]"}:
-            raise ValueError(f"Invalid or incomplete policy syntax near {cond_text[pos:pos+24]!r}")
-        pos += 1
+        if ch == "." and (pos + 1 == n or cond_text[pos + 1].isspace()):
+            pos += 1
+            continue
+        raise ValueError(f"Invalid or unsupported policy syntax near {cond_text[pos:pos+24]!r}")
 
     if len(tokens) > MAX_TOKENS:
         raise ValueError(f"Policy exceeds max token limit ({MAX_TOKENS})")
@@ -763,7 +838,7 @@ def _tokenize_condition(cond_text: str) -> list[_Tok]:
 
 
 def _group_same_field_ors(tokens: list[_Tok]) -> list[_Tok]:
-    """Bind adjacent same-field `OR` predicates tightly before implicit `AND` insertion."""
+    """Bind adjacent same-field `OR` predicates tightly only across implicit `AND` boundaries."""
     if not tokens:
         return tokens
     out: list[_Tok] = []
@@ -791,9 +866,21 @@ def _group_same_field_ors(tokens: list[_Tok]) -> list[_Tok]:
             ):
                 group.append(tokens[j + 1].value)
                 j += 2
-            out.append(_Tok("NODE", OrNode(tuple(group))))
-            i = j
-            continue
+
+            left_tok = out[-1] if out else None
+            right_tok = tokens[j] if j < len(tokens) else None
+            has_explicit_tight_op = (
+                (left_tok is not None and left_tok.kind in {"AND", "NOT"})
+                or (right_tok is not None and right_tok.kind == "AND")
+            )
+            has_implicit_and = (
+                (left_tok is not None and left_tok.kind in {"NODE", "RPAREN"})
+                or (right_tok is not None and right_tok.kind in {"NODE", "LPAREN", "NOT"})
+            )
+            if not has_explicit_tight_op and has_implicit_and:
+                out.append(_Tok("NODE", OrNode(tuple(group))))
+                i = j
+                continue
         out.append(tok)
         i += 1
     return out
@@ -969,11 +1056,8 @@ def compile_nl_rule(
     else:
         resolved_storage = StorageRouting.COLD_DISPUTE_ARCHIVE
 
-    # Strip leading/trailing action directive wrappers before condition lexing
-    cond_text = _LEADING_DIRECTIVE_RE.sub("", stripped)
-    cond_text = _TRAILING_DIRECTIVE_RE.sub("", cond_text).strip()
-    if not cond_text:
-        cond_text = stripped
+    # Strip leading/trailing action/storage/severity directive wrappers before condition lexing
+    cond_text = _strip_directive_clauses(stripped)
 
     # Stage 2 & 3: Lex -> Same-field OR grouping -> Implicit AND -> Recursive-descent AST
     raw_tokens = _tokenize_condition(cond_text)
@@ -1024,6 +1108,7 @@ class _PolicySnapshot:
     policies: tuple[_CompiledPolicy, ...]
     by_id: dict[str, _CompiledPolicy]
     prompt_rubric: str
+    reset_epoch: int = 0
 
 
 def _render_rubric(policies: Sequence[_CompiledPolicy], version: int) -> str:
@@ -1037,6 +1122,76 @@ def _render_rubric(policies: Sequence[_CompiledPolicy], version: int) -> str:
             f"storage={item.spec.storage_routing.value} :: {p.rule_text}"
         )
     return "\n".join(lines)
+
+
+class _SyncPathLock:
+    """Reentrant intra-process (RLock) + cross-process (flock LOCK_EX) per resolved sync path."""
+
+    def __init__(self, resolved_sync_path: str) -> None:
+        self.resolved_sync_path = resolved_sync_path
+        self.lock_path = Path(f"{resolved_sync_path}.lock")
+        self._rlock = threading.RLock()
+        self._depth = 0
+        self._fd: Optional[int] = None
+
+    @contextmanager
+    def acquire(self, *, create_parent: bool) -> Iterator[None]:
+        self._rlock.acquire()
+        entered = False
+        try:
+            if self._depth == 0:
+                if create_parent:
+                    self.lock_path.parent.mkdir(parents=True, exist_ok=True)
+                flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_CLOEXEC", 0)
+                fd = os.open(self.lock_path, flags, 0o666)
+                try:
+                    if fcntl is not None:
+                        fcntl.flock(fd, fcntl.LOCK_EX)
+                except BaseException:
+                    os.close(fd)
+                    raise
+                self._fd = fd
+            self._depth += 1
+            entered = True
+            yield
+        finally:
+            if entered:
+                self._depth -= 1
+                if self._depth == 0:
+                    fd_to_close = self._fd
+                    self._fd = None
+                    if fd_to_close is not None:
+                        try:
+                            if fcntl is not None:
+                                fcntl.flock(fd_to_close, fcntl.LOCK_UN)
+                        finally:
+                            os.close(fd_to_close)
+            self._rlock.release()
+
+
+_SYNC_PATH_LOCKS_GUARD = threading.Lock()
+_SYNC_PATH_LOCKS: weakref.WeakValueDictionary[str, _SyncPathLock] = (
+    weakref.WeakValueDictionary()
+)
+
+
+@contextmanager
+def _acquire_sync_path_lock(
+    sync_path: Optional[Path],
+    *,
+    create_parent: bool,
+) -> Iterator[None]:
+    if sync_path is None:
+        yield
+        return
+    resolved = os.path.realpath(os.fspath(sync_path))
+    with _SYNC_PATH_LOCKS_GUARD:
+        lock_obj = _SYNC_PATH_LOCKS.get(resolved)
+        if lock_obj is None:
+            lock_obj = _SyncPathLock(resolved)
+            _SYNC_PATH_LOCKS[resolved] = lock_obj
+    with lock_obj.acquire(create_parent=create_parent):
+        yield
 
 
 class ZeroDayPolicyEngine:
@@ -1056,6 +1211,7 @@ class ZeroDayPolicyEngine:
             policies=(),
             by_id={},
             prompt_rubric=_render_rubric((), 0),
+            reset_epoch=0,
         )
         self._last_propagation_ttl_ms: Optional[float] = None
         self._listeners: list[Callable[[dict[str, Any]], None]] = []
@@ -1068,6 +1224,8 @@ class ZeroDayPolicyEngine:
         self._poll_interval_s = max(0.05, float(poll_interval_s))
         self._last_sync_check_mono = 0.0
         self._last_sync_mtime_ns: Optional[int] = None
+        self._last_sync_size: Optional[int] = None
+        self._last_sync_ino: Optional[int] = None
 
         if self._sync_path is not None and self._sync_path.exists():
             self.maybe_refresh(force=True)
@@ -1107,44 +1265,49 @@ class ZeroDayPolicyEngine:
             storage_override=storage_routing,
         )
 
-        now_ms = int(time.time() * 1000)
         pid = policy_id or f"pol_{uuid.uuid4().hex[:10]}"
         clean_author = (author or "analyst").strip() or "analyst"
 
-        with self._lock:
-            new_version = self._snapshot.version + 1
-            ttl_ms = max(0.001, round((time.perf_counter() - t0) * 1000.0, 4))
-            policy = ZeroDayPolicy(
-                policy_id=pid,
-                rule_text=rule_text.strip(),
-                action=compiled.action,
-                severity=compiled.severity,
-                author=clean_author,
-                created_at_epoch_ms=now_ms,
-                updated_at_epoch_ms=now_ms,
-                propagation_ttl_ms=ttl_ms,
-                active=True,
-                version=new_version,
-            )
-            entry = _CompiledPolicy(policy=policy, spec=compiled)
-            new_list = tuple(
-                [p for p in self._snapshot.policies if p.policy.policy_id != pid] + [entry]
-            )
-            new_by_id = {p.policy.policy_id: p for p in new_list}
-            self._snapshot = _PolicySnapshot(
-                version=new_version,
-                updated_at_epoch_ms=now_ms,
-                policies=new_list,
-                by_id=new_by_id,
-                prompt_rubric=_render_rubric(new_list, new_version),
-            )
-            self._persist_sync_unlocked()
-            # Re-measure including atomic swap + sync write
-            final_ttl_ms = max(0.001, round((time.perf_counter() - t0) * 1000.0, 4))
-            policy.propagation_ttl_ms = final_ttl_ms
-            self._last_propagation_ttl_ms = final_ttl_ms
-            snapshot_dict = self.export_snapshot_dict()
-            listeners = list(self._listeners)
+        sync_path = self._sync_path
+        with _acquire_sync_path_lock(sync_path, create_parent=True):
+            with self._lock:
+                if sync_path is not None:
+                    self._maybe_refresh_locked(force=True, sync_path=sync_path)
+                new_version = self._snapshot.version + 1
+                now_ms = max(int(time.time() * 1000), self._snapshot.updated_at_epoch_ms)
+                ttl_ms = max(0.001, round((time.perf_counter() - t0) * 1000.0, 4))
+                policy = ZeroDayPolicy(
+                    policy_id=pid,
+                    rule_text=rule_text.strip(),
+                    action=compiled.action,
+                    severity=compiled.severity,
+                    author=clean_author,
+                    created_at_epoch_ms=now_ms,
+                    updated_at_epoch_ms=now_ms,
+                    propagation_ttl_ms=ttl_ms,
+                    active=True,
+                    version=new_version,
+                )
+                entry = _CompiledPolicy(policy=policy, spec=compiled)
+                new_list = tuple(
+                    [p for p in self._snapshot.policies if p.policy.policy_id != pid] + [entry]
+                )
+                new_by_id = {p.policy.policy_id: p for p in new_list}
+                new_snapshot = _PolicySnapshot(
+                    version=new_version,
+                    updated_at_epoch_ms=now_ms,
+                    policies=new_list,
+                    by_id=new_by_id,
+                    prompt_rubric=_render_rubric(new_list, new_version),
+                    reset_epoch=self._snapshot.reset_epoch,
+                )
+                self._persist_snapshot_unlocked(new_snapshot, sync_path=sync_path)
+                self._snapshot = new_snapshot
+                self._last_propagation_ttl_ms = max(
+                    0.001, round((time.perf_counter() - t0) * 1000.0, 4)
+                )
+                snapshot_dict = self._snapshot_to_dict(new_snapshot)
+                listeners = list(self._listeners)
 
         for cb in listeners:
             try:
@@ -1156,28 +1319,34 @@ class ZeroDayPolicyEngine:
     def remove_policy(self, policy_id: str) -> bool:
         """Remove an existing policy by ID. Returns False without bumping version if missing."""
         t0 = time.perf_counter()
-        with self._lock:
-            if policy_id not in self._snapshot.by_id:
-                return False
-            now_ms = int(time.time() * 1000)
-            new_version = self._snapshot.version + 1
-            new_list = tuple(
-                p for p in self._snapshot.policies if p.policy.policy_id != policy_id
-            )
-            new_by_id = {p.policy.policy_id: p for p in new_list}
-            self._snapshot = _PolicySnapshot(
-                version=new_version,
-                updated_at_epoch_ms=now_ms,
-                policies=new_list,
-                by_id=new_by_id,
-                prompt_rubric=_render_rubric(new_list, new_version),
-            )
-            self._persist_sync_unlocked()
-            self._last_propagation_ttl_ms = max(
-                0.001, round((time.perf_counter() - t0) * 1000.0, 4)
-            )
-            snapshot_dict = self.export_snapshot_dict()
-            listeners = list(self._listeners)
+        sync_path = self._sync_path
+        with _acquire_sync_path_lock(sync_path, create_parent=True):
+            with self._lock:
+                if sync_path is not None:
+                    self._maybe_refresh_locked(force=True, sync_path=sync_path)
+                if policy_id not in self._snapshot.by_id:
+                    return False
+                now_ms = max(int(time.time() * 1000), self._snapshot.updated_at_epoch_ms)
+                new_version = self._snapshot.version + 1
+                new_list = tuple(
+                    p for p in self._snapshot.policies if p.policy.policy_id != policy_id
+                )
+                new_by_id = {p.policy.policy_id: p for p in new_list}
+                new_snapshot = _PolicySnapshot(
+                    version=new_version,
+                    updated_at_epoch_ms=now_ms,
+                    policies=new_list,
+                    by_id=new_by_id,
+                    prompt_rubric=_render_rubric(new_list, new_version),
+                    reset_epoch=self._snapshot.reset_epoch,
+                )
+                self._persist_snapshot_unlocked(new_snapshot, sync_path=sync_path)
+                self._snapshot = new_snapshot
+                self._last_propagation_ttl_ms = max(
+                    0.001, round((time.perf_counter() - t0) * 1000.0, 4)
+                )
+                snapshot_dict = self._snapshot_to_dict(new_snapshot)
+                listeners = list(self._listeners)
 
         for cb in listeners:
             try:
@@ -1189,23 +1358,38 @@ class ZeroDayPolicyEngine:
     def clear_policies(self, *, reset_version: bool = False) -> int:
         """Remove all active policies and return count removed."""
         t0 = time.perf_counter()
-        with self._lock:
-            count = len(self._snapshot.policies)
-            new_version = 0 if reset_version else (self._snapshot.version + 1 if count > 0 else self._snapshot.version)
-            now_ms = int(time.time() * 1000)
-            self._snapshot = _PolicySnapshot(
-                version=new_version,
-                updated_at_epoch_ms=now_ms,
-                policies=(),
-                by_id={},
-                prompt_rubric=_render_rubric((), new_version),
-            )
-            self._persist_sync_unlocked()
-            self._last_propagation_ttl_ms = max(
-                0.001, round((time.perf_counter() - t0) * 1000.0, 4)
-            )
-            snapshot_dict = self.export_snapshot_dict()
-            listeners = list(self._listeners)
+        sync_path = self._sync_path
+        with _acquire_sync_path_lock(sync_path, create_parent=True):
+            with self._lock:
+                if sync_path is not None:
+                    self._maybe_refresh_locked(force=True, sync_path=sync_path)
+                count = len(self._snapshot.policies)
+                new_version = (
+                    0
+                    if reset_version
+                    else (self._snapshot.version + 1 if count > 0 else self._snapshot.version)
+                )
+                new_reset_epoch = (
+                    self._snapshot.reset_epoch + 1
+                    if reset_version
+                    else self._snapshot.reset_epoch
+                )
+                now_ms = max(int(time.time() * 1000), self._snapshot.updated_at_epoch_ms)
+                new_snapshot = _PolicySnapshot(
+                    version=new_version,
+                    updated_at_epoch_ms=now_ms,
+                    policies=(),
+                    by_id={},
+                    prompt_rubric=_render_rubric((), new_version),
+                    reset_epoch=new_reset_epoch,
+                )
+                self._persist_snapshot_unlocked(new_snapshot, sync_path=sync_path)
+                self._snapshot = new_snapshot
+                self._last_propagation_ttl_ms = max(
+                    0.001, round((time.perf_counter() - t0) * 1000.0, 4)
+                )
+                snapshot_dict = self._snapshot_to_dict(new_snapshot)
+                listeners = list(self._listeners)
 
         if count > 0:
             for cb in listeners:
@@ -1276,26 +1460,34 @@ class ZeroDayPolicyEngine:
             ),
         )
 
-    def export_snapshot_dict(self) -> dict[str, Any]:
-        """Serialize current policy snapshot for cross-worker replication."""
-        snap = self._snapshot
+    @staticmethod
+    def _snapshot_to_dict(snapshot: _PolicySnapshot) -> dict[str, Any]:
         return {
-            "version": snap.version,
-            "updated_at_epoch_ms": snap.updated_at_epoch_ms,
+            "version": snapshot.version,
+            "reset_epoch": snapshot.reset_epoch,
+            "updated_at_epoch_ms": snapshot.updated_at_epoch_ms,
             "policies": [
                 {
                     "policy": item.policy.model_dump(mode="json"),
                     "storage_routing": item.spec.storage_routing.value,
                 }
-                for item in snap.policies
+                for item in snapshot.policies
             ],
         }
+
+    def export_snapshot_dict(self) -> dict[str, Any]:
+        """Serialize current policy snapshot for cross-worker replication."""
+        return self._snapshot_to_dict(self._snapshot)
 
     def apply_remote_snapshot(self, snapshot_data: Mapping[str, Any]) -> bool:
         """Idempotently apply a newer remote snapshot (from Pub/Sub or file sync)."""
         remote_version = int(snapshot_data.get("version", 0))
+        remote_reset_epoch = int(snapshot_data.get("reset_epoch", 0))
         with self._lock:
-            if remote_version <= self._snapshot.version:
+            if (remote_reset_epoch, remote_version) <= (
+                self._snapshot.reset_epoch,
+                self._snapshot.version,
+            ):
                 return False
             compiled_items: list[_CompiledPolicy] = []
             for raw_entry in snapshot_data.get("policies", []):
@@ -1315,39 +1507,87 @@ class ZeroDayPolicyEngine:
                 policies=tup,
                 by_id={p.policy.policy_id: p for p in tup},
                 prompt_rubric=_render_rubric(tup, remote_version),
+                reset_epoch=remote_reset_epoch,
             )
             return True
 
-    def maybe_refresh(self, *, force: bool = False) -> bool:
-        """Check `policy_sync_path` for newer policy snapshots without background threads."""
-        if self._sync_path is None:
-            return False
+    def _maybe_refresh_locked(self, *, force: bool, sync_path: Path) -> bool:
         now_mono = time.monotonic()
         if not force and (now_mono - self._last_sync_check_mono) < self._poll_interval_s:
             return False
         self._last_sync_check_mono = now_mono
         try:
-            stat = self._sync_path.stat()
-        except FileNotFoundError:
+            stat = sync_path.stat()
+        except OSError:
             return False
-        if not force and self._last_sync_mtime_ns == stat.st_mtime_ns:
+        sig = (stat.st_mtime_ns, stat.st_size, stat.st_ino)
+        if (
+            not force
+            and (self._last_sync_mtime_ns, self._last_sync_size, self._last_sync_ino) == sig
+        ):
             return False
         try:
-            data = json.loads(self._sync_path.read_text(encoding="utf-8"))
+            data = json.loads(sync_path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
             return False
-        self._last_sync_mtime_ns = stat.st_mtime_ns
-        return self.apply_remote_snapshot(data)
-
-    def _persist_sync_unlocked(self) -> None:
-        if self._sync_path is None:
-            return
-        self._sync_path.parent.mkdir(parents=True, exist_ok=True)
-        tmp_path = self._sync_path.with_suffix(f".tmp.{os.getpid()}.{threading.get_ident()}")
-        payload = json.dumps(self.export_snapshot_dict(), separators=(",", ":"))
-        tmp_path.write_text(payload, encoding="utf-8")
-        os.replace(tmp_path, self._sync_path)
         try:
-            self._last_sync_mtime_ns = self._sync_path.stat().st_mtime_ns
+            applied = self.apply_remote_snapshot(data)
+        except (ValueError, KeyError, TypeError):
+            return False
+        self._last_sync_mtime_ns, self._last_sync_size, self._last_sync_ino = sig
+        return applied
+
+    def maybe_refresh(self, *, force: bool = False) -> bool:
+        """Check `policy_sync_path` for newer policy snapshots without background threads."""
+        sync_path = self._sync_path
+        if sync_path is None:
+            return False
+        if not force and (time.monotonic() - self._last_sync_check_mono) < self._poll_interval_s:
+            return False
+        try:
+            resolved = os.path.realpath(os.fspath(sync_path))
+            if not sync_path.exists() and not Path(f"{resolved}.lock").exists():
+                return False
+        except OSError:
+            return False
+        try:
+            with _acquire_sync_path_lock(sync_path, create_parent=False):
+                with self._lock:
+                    return self._maybe_refresh_locked(force=force, sync_path=sync_path)
+        except OSError:
+            return False
+
+    def _persist_snapshot_unlocked(
+        self,
+        snapshot: _PolicySnapshot,
+        *,
+        sync_path: Optional[Path] = None,
+    ) -> None:
+        target_path = sync_path if sync_path is not None else self._sync_path
+        if target_path is None:
+            return
+        resolved_target = Path(os.path.realpath(os.fspath(target_path)))
+        resolved_target.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = resolved_target.with_suffix(
+            f".tmp.{os.getpid()}.{threading.get_ident()}"
+        )
+        payload = json.dumps(self._snapshot_to_dict(snapshot), separators=(",", ":"))
+        try:
+            tmp_path.write_text(payload, encoding="utf-8")
+            os.replace(tmp_path, resolved_target)
+        except Exception:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
+        try:
+            st = resolved_target.stat()
+            self._last_sync_mtime_ns = st.st_mtime_ns
+            self._last_sync_size = st.st_size
+            self._last_sync_ino = st.st_ino
         except OSError:
             pass
+
+    def _persist_sync_unlocked(self) -> None:
+        self._persist_snapshot_unlocked(self._snapshot)

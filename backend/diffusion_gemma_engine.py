@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import math
 import os
+import re
 import threading
 import time
 from dataclasses import dataclass
@@ -37,7 +38,13 @@ from fraud_platform.schemas import (
 )
 from models.lgbm_trainer import DEFAULT_ARTIFACT_PATH, LGBMTriageScorer
 from models.synthetic_ieee_cis import NUM_FEATURES, extract_features_from_components
-from backend.policy_engine import PolicyMatchResult, ZeroDayPolicyEngine
+from backend.policy_engine import (
+    ACTION_PRIORITY,
+    PolicyMatchResult,
+    SEVERITY_PRIORITY,
+    STORAGE_PRIORITY,
+    ZeroDayPolicyEngine,
+)
 from backend.quarantine_store import HotGraphQuarantineStore
 from backend.session_window import SessionWindowAggregator, record_from_raw_event, compute_window_permutations
 
@@ -560,36 +567,15 @@ class LocalDeterministicDiffusionBackend:
             q3 = StorageRouting.HOT_GRAPH_WATCH
             reason_notes.append("Borderline ambiguity; requesting 3DS biometric step-up")
 
-        # Apply Zero-Day NL Policy Overlay when matched
-        if policy_match is not None and policy_match.matched:
-            q1 = policy_match.action
-            q0 = policy_match.severity
-            q3 = policy_match.storage_routing
-            if q1 == InlineAction.BLOCK_AND_LOCK and q2 in {
-                TaxonomyCode.CLEAN_RETURNING,
-                TaxonomyCode.CLEAN_VIP_BURST,
-                TaxonomyCode.CLEAN_FIRST_TIMER,
-            }:
-                q2 = (
-                    TaxonomyCode.FIRST_TIMER_STEALTH_BOT
-                    if is_first_time
-                    else TaxonomyCode.ATO_PROXY_KILL_CHAIN
-                )
-            elif q1 == InlineAction.APPROVE and q2 not in {
-                TaxonomyCode.CLEAN_RETURNING,
-                TaxonomyCode.CLEAN_VIP_BURST,
-                TaxonomyCode.CLEAN_FIRST_TIMER,
-            }:
-                if user.is_vip and perm.txns_count_5m >= 2:
-                    q2 = TaxonomyCode.CLEAN_VIP_BURST
-                elif is_first_time:
-                    q2 = TaxonomyCode.CLEAN_FIRST_TIMER
-                else:
-                    q2 = TaxonomyCode.CLEAN_RETURNING
-            reason_notes.append(
-                f"Zero-Day Policy override ({policy_match.winning_policy.policy_id}): "
-                f"{policy_match.winning_policy.rule_text}"
-            )
+        # Apply Zero-Day NL Policy Overlay when matched (never downgrade unless explicit APPROVE)
+        slots, overlay_note = _apply_zero_day_policy_overlay(
+            DecisionSlots(q0=q0, q1=q1, q2=q2, q3=q3),
+            payload,
+            policy_match,
+        )
+        q0, q1, q2, q3 = slots.q0, slots.q1, slots.q2, slots.q3
+        if overlay_note:
+            reason_notes.append(overlay_note)
 
         # Compute calibrated per-slot logits & Shannon entropy (Hesitation %)
         q0_idx = list(RiskSeverityTier).index(q0)
@@ -611,7 +597,6 @@ class LocalDeterministicDiffusionBackend:
             slot_confidences[slot_name] = round(probs[win_idx], 6)
             slot_entropies[slot_name] = norm_ent
 
-        slots = DecisionSlots(q0=q0, q1=q1, q2=q2, q3=q3)
         unmask_ms = max((time.perf_counter_ns() - t0) / 1_000_000.0, 1e-6)
         return UnmaskResult(
             slots=slots,
@@ -625,9 +610,96 @@ class LocalDeterministicDiffusionBackend:
         )
 
 
+def _apply_zero_day_policy_overlay(
+    slots: DecisionSlots,
+    payload: CanonicalFraudPayload,
+    policy_match: Optional[PolicyMatchResult],
+) -> tuple[DecisionSlots, Optional[str]]:
+    """Apply matched Zero-Day policy without downgrading higher-severity fraud blocks."""
+    if policy_match is None or not policy_match.matched:
+        return slots, None
+
+    q0, q1, q2, q3 = slots.q0, slots.q1, slots.q2, slots.q3
+    is_first_time = payload.is_first_time_device
+    user = payload.user_context
+    perm = payload.dataflow_5m_window_permutations
+
+    if policy_match.action == InlineAction.APPROVE:
+        q1 = InlineAction.APPROVE
+        q0 = policy_match.severity
+        q3 = policy_match.storage_routing
+        if q2 not in {
+            TaxonomyCode.CLEAN_RETURNING,
+            TaxonomyCode.CLEAN_VIP_BURST,
+            TaxonomyCode.CLEAN_FIRST_TIMER,
+        }:
+            if user.is_vip and perm.txns_count_5m >= 2:
+                q2 = TaxonomyCode.CLEAN_VIP_BURST
+            elif is_first_time:
+                q2 = TaxonomyCode.CLEAN_FIRST_TIMER
+            else:
+                q2 = TaxonomyCode.CLEAN_RETURNING
+    else:
+        q1 = max((q1, policy_match.action), key=lambda a: ACTION_PRIORITY[a])
+        q0 = max((q0, policy_match.severity), key=lambda s: SEVERITY_PRIORITY[s])
+        q3 = max((q3, policy_match.storage_routing), key=lambda st: STORAGE_PRIORITY[st])
+        if q1 == InlineAction.BLOCK_AND_LOCK and q2 in {
+            TaxonomyCode.CLEAN_RETURNING,
+            TaxonomyCode.CLEAN_VIP_BURST,
+            TaxonomyCode.CLEAN_FIRST_TIMER,
+        }:
+            q2 = (
+                TaxonomyCode.FIRST_TIMER_STEALTH_BOT
+                if is_first_time
+                else TaxonomyCode.ATO_PROXY_KILL_CHAIN
+            )
+
+    note = (
+        f"Zero-Day Policy override ({policy_match.winning_policy.policy_id}): "
+        f"{policy_match.winning_policy.rule_text}"
+    )
+    return DecisionSlots(q0=q0, q1=q1, q2=q2, q3=q3), note
+
+
 # ---------------------------------------------------------------------------
 # 4. VertexAIPSCvLLMBackend (Private Service Connect / dgem Single-Step)
 # ---------------------------------------------------------------------------
+
+
+_VERTEX_ENDPOINT_RE = re.compile(
+    r"^projects/(?P<project>[a-zA-Z0-9-]+)/locations/(?P<location>[a-zA-Z0-9-]+)/endpoints/(?P<endpoint>[a-zA-Z0-9_-]+)(?::predict)?$"
+)
+
+
+def _resolve_endpoint_url(
+    endpoint_or_resource: str,
+    *,
+    psc_base_url: Optional[str] = None,
+) -> str:
+    raw = (endpoint_or_resource or "").strip()
+    if not raw:
+        raise ValueError("endpoint_url must be a non-empty URL or Vertex AI endpoint resource path")
+    if raw.startswith("http://") or raw.startswith("https://"):
+        return raw
+    m = _VERTEX_ENDPOINT_RE.fullmatch(raw)
+    if m:
+        project = m.group("project")
+        location = m.group("location")
+        endpoint = m.group("endpoint")
+        base = (psc_base_url or os.environ.get("VERTEX_PSC_BASE_URL", "")).strip().rstrip("/")
+        if base:
+            if not (base.startswith("http://") or base.startswith("https://")):
+                raise ValueError(
+                    f"VERTEX_PSC_BASE_URL / psc_base_url must be an http(s) URL, got: {base!r}"
+                )
+            return f"{base}/v1/projects/{project}/locations/{location}/endpoints/{endpoint}:predict"
+        return (
+            f"https://{location}-aiplatform.googleapis.com/v1/"
+            f"projects/{project}/locations/{location}/endpoints/{endpoint}:predict"
+        )
+    raise ValueError(
+        f"endpoint_url must be an http(s) URL or Vertex AI endpoint resource path, got: {endpoint_or_resource!r}"
+    )
 
 
 class VertexAIPSCvLLMBackend:
@@ -647,10 +719,15 @@ class VertexAIPSCvLLMBackend:
         timeout_ms: float = 50.0,
         auth_token_env_var: str = "VERTEX_AI_ACCESS_TOKEN",
         fallback_backend: Optional[DiffusionGemmaBackend] = None,
+        psc_base_url: Optional[str] = None,
     ) -> None:
         if not endpoint_url or not endpoint_url.strip():
             raise ValueError("endpoint_url must be a non-empty URL")
-        self.endpoint_url = endpoint_url.strip()
+        self.raw_endpoint = endpoint_url.strip()
+        self.endpoint_url = _resolve_endpoint_url(
+            self.raw_endpoint,
+            psc_base_url=psc_base_url,
+        )
         self.model_id = model_id
         self.diffusion_max_steps = diffusion_max_steps
         self.timeout_ms = max(1.0, float(timeout_ms))
@@ -667,6 +744,7 @@ class VertexAIPSCvLLMBackend:
             "diffusion_read_only": True,
             "diffusion_constrained": True,
             "backend": "VertexAIPSCvLLMBackend",
+            "raw_endpoint": self.raw_endpoint,
             "endpoint_url": self.endpoint_url,
             "mode": "vertex_ai_psc",
         }
@@ -743,7 +821,16 @@ class VertexAIPSCvLLMBackend:
             psc_hop_ms = max((time.perf_counter_ns() - t0) / 1_000_000.0, 1e-6)
             resp.raise_for_status()
             data = resp.json()
-            raw_slots = data.get("slots") or data.get("answers") or {}
+            payload_data: Mapping[str, Any] = data
+            if (
+                isinstance(data, dict)
+                and isinstance(data.get("predictions"), list)
+                and data["predictions"]
+                and isinstance(data["predictions"][0], dict)
+            ):
+                payload_data = data["predictions"][0]
+
+            raw_slots = payload_data.get("slots") or payload_data.get("answers") or {}
             q0_raw = str(raw_slots["q0"]).strip().upper()
             q1_raw = str(raw_slots["q1"]).strip().upper()
             q2_raw = str(raw_slots["q2"]).strip().upper()
@@ -755,14 +842,20 @@ class VertexAIPSCvLLMBackend:
                 q2=_Q2_OPTION_MAP.get(q2_raw) or TaxonomyCode(q2_raw),
                 q3=_Q3_OPTION_MAP.get(q3_raw) or StorageRouting(q3_raw),
             )
+            slots, overlay_note = _apply_zero_day_policy_overlay(slots, payload, policy_match)
+            reasoning_summary = str(
+                payload_data.get("reasoning_summary", "VertexAIPSCvLLMBackend 1-step unmask")
+            )
+            if overlay_note:
+                reasoning_summary = f"{reasoning_summary}; {overlay_note}"
             return UnmaskResult(
                 slots=slots,
-                slot_confidences=dict(data.get("slot_confidences", {})),
-                slot_entropies=dict(data.get("slot_entropies", {})),
-                reasoning_summary=str(data.get("reasoning_summary", "VertexAIPSCvLLMBackend 1-step unmask")),
+                slot_confidences=dict(payload_data.get("slot_confidences", {})),
+                slot_entropies=dict(payload_data.get("slot_entropies", {})),
+                reasoning_summary=reasoning_summary,
                 backend_name="VertexAIPSCvLLMBackend",
                 psc_hop_ms=min(psc_hop_ms, 5.0),
-                diffusion_unmask_ms=float(data.get("diffusion_unmask_ms", 1.0)),
+                diffusion_unmask_ms=float(payload_data.get("diffusion_unmask_ms", 1.0)),
                 fallback_used=False,
             )
         except Exception as exc:
@@ -788,6 +881,39 @@ class VertexAIPSCvLLMBackend:
 # ---------------------------------------------------------------------------
 # 5. Cascaded DiffusionGemmaEngine (Stages 0-4)
 # ---------------------------------------------------------------------------
+
+
+def apply_pre_checkout_watch_guard(
+    scored: ScoredDecisionEvent,
+    event_type: EventType | str,
+) -> ScoredDecisionEvent:
+    """Downgrade pre-checkout HOT_GRAPH_QUARANTINE to HOT_GRAPH_WATCH + MANUAL_REVIEW unless policy matched."""
+    et = event_type if isinstance(event_type, EventType) else EventType(str(event_type))
+    if (
+        et != EventType.CHECKOUT
+        and scored.decision_slots.q3 == StorageRouting.HOT_GRAPH_QUARANTINE
+        and not scored.matched_policy_ids
+    ):
+        q0 = scored.decision_slots.q0
+        q2 = scored.decision_slots.q2
+        if q2 == TaxonomyCode.ATO_PROXY_KILL_CHAIN:
+            q0 = RiskSeverityTier.HIGH
+            q2 = (
+                TaxonomyCode.CLEAN_FIRST_TIMER
+                if scored.canonical_payload.is_first_time_device
+                else TaxonomyCode.CLEAN_RETURNING
+            )
+        return scored.model_copy(
+            update={
+                "decision_slots": DecisionSlots(
+                    q0=q0,
+                    q1=InlineAction.MANUAL_REVIEW,
+                    q2=q2,
+                    q3=StorageRouting.HOT_GRAPH_WATCH,
+                )
+            }
+        )
+    return scored
 
 
 class DiffusionGemmaEngine:
@@ -861,14 +987,24 @@ class DiffusionGemmaEngine:
     def _apply_q3_sink(self, scored: ScoredDecisionEvent) -> None:
         q3 = scored.decision_slots.q3
         if q3 == StorageRouting.HOT_GRAPH_QUARANTINE:
+            q2 = scored.decision_slots.q2
+            user_id = scored.canonical_payload.user_context.user_id
+            distinct_users = (
+                scored.canonical_payload.dataflow_5m_window_permutations.device_id_user_id_distinct_count
+            )
+            should_link_user = bool(user_id and user_id.strip()) and (
+                q2 in {TaxonomyCode.FIRST_TIMER_STEALTH_BOT, TaxonomyCode.BIN_TESTING_RING}
+                or (scored.path_taken == PipelinePath.LGBM_CPU_BOT and distinct_users == 1)
+            )
             try:
                 self.quarantine_store.quarantine(
                     device_id=scored.device_id,
                     reason=scored.reasoning_summary or "HOT_GRAPH_QUARANTINE",
-                    taxonomy=scored.decision_slots.q2,
+                    taxonomy=q2,
                     severity=scored.decision_slots.q0,
                     event_id=scored.event_id,
                     timestamp_epoch_ms=scored.timestamp_epoch_ms,
+                    linked_user_ids=[user_id] if should_link_user else (),
                 )
             except TypeError:
                 self.quarantine_store.quarantine(
@@ -1117,20 +1253,6 @@ class DiffusionGemmaEngine:
         # Pre-checkout session telemetry events (LOGIN_FAIL/LOGIN_OK/EMAIL_CHANGE/CVV_FAIL)
         # monitor the session via HOT_GRAPH_WATCH instead of preemptively hard-blocking
         # before the CHECKOUT kill-chain arrives (unless a Zero-Day policy matched).
-        if (
-            event.event_type != EventType.CHECKOUT
-            and scored.decision_slots.q3 == StorageRouting.HOT_GRAPH_QUARANTINE
-            and not scored.matched_policy_ids
-        ):
-            scored = scored.model_copy(
-                update={
-                    "decision_slots": DecisionSlots(
-                        q0=scored.decision_slots.q0,
-                        q1=InlineAction.MANUAL_REVIEW,
-                        q2=scored.decision_slots.q2,
-                        q3=StorageRouting.HOT_GRAPH_WATCH,
-                    )
-                }
-            )
+        scored = apply_pre_checkout_watch_guard(scored, event.event_type)
         self._apply_q3_sink(scored)
         return scored

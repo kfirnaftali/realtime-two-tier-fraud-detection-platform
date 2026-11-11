@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import threading
 import time
 from collections import deque
@@ -91,7 +92,12 @@ def format_sequence_token(
         return f"CVV_FAIL({record.user_id},BIN:{record.card_bin})"
 
     amt = float(record.amount_usd)
-    amt_str = f"{int(round(amt))}" if abs(amt - round(amt)) < 1e-6 else f"{amt:.2f}"
+    if not math.isfinite(amt):
+        amt_str = str(amt)
+    elif abs(amt - round(amt)) < 1e-6:
+        amt_str = f"{int(round(amt))}"
+    else:
+        amt_str = f"{amt:.2f}"
     return f"CHECKOUT(${amt_str})"
 
 

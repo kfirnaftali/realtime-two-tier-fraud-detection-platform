@@ -1,0 +1,42 @@
+# Exclude local virtualenvs, VCS, caches, tests, runtime outputs, and secrets from Cloud Build uploads.
+# Self-contained (omits include of .gitignore) so .gitignore's `dist/` never omits frontend/dist/index.html.
+.gcloudignore
+.venv/
+**/.venv/
+.git/
+.gitignore
+__pycache__/
+**/__pycache__/
+**/*.pyc
+**/*.pyo
+**/*.pyd
+.pytest_cache/
+**/.pytest_cache/
+.tmp/
+**/.tmp/
+*.egg-info/
+**/*.egg-info/
+/build/
+/dist/
+tests/
+pipeline_output/
+.env*
+**/.env*
+*.pem
+**/*.pem
+*.key
+**/*.key
+*service-account*.json
+**/*service-account*.json
+.DS_Store
+**/.DS_Store
+
+# Keep Cloud Run UI static bundle and fast-path source assets while excluding node_modules or stray frontend files.
+frontend/*
+!frontend/dist/
+frontend/dist/*
+!frontend/dist/index.html
+!frontend/src/
+frontend/src/*
+!frontend/src/styles.css
+!frontend/src/app.js

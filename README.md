@@ -18,3 +18,53 @@ A low-cost, low-latency real-time behavioral fraud detection platform combining 
 .venv/bin/pip check
 .venv/bin/pytest tests/test_schemas_and_lgbm.py -v
 ```
+
+## Running Locally (Zero-Cost CPU + Harness Mode)
+
+1. **Command Center UI & API**:
+   ```bash
+   .venv/bin/uvicorn monitoring_app.app:app --host 127.0.0.1 --port 8080
+   ```
+   Open `http://127.0.0.1:8080` to inspect the Window & Telemetry Inspector, LightGBM vs. DiffusionGemma comparison card, 11-KPI FinOps scorecard, 1-click Red-Team Scenarios 1–5, and Live Zero-Day Policy Editor.
+
+2. **Apache Beam / Dataflow Pipeline (DirectRunner)**:
+   ```bash
+   .venv/bin/python cart_promo_pipeline.py \
+     --runner=DirectRunner \
+     --region=us-central1 \
+     --use_public_ips=false \
+     --input_file=/path/to/events.jsonl \
+     --output_dir=/tmp/fraud_pipeline_out
+   ```
+
+## Running Unit & E2E Tests
+
+```bash
+.venv/bin/pytest tests/test_schemas_and_lgbm.py tests/test_pipeline_and_engine.py tests/test_deployment_configs.py -v
+.venv/bin/pytest tests/e2e/ -v
+```
+
+## Cloud Deployment (`deploy.sh`)
+
+`deploy.sh` provisions the VPC/Private Google Access subnet, Private Service Connect (PSC) endpoints, Artifact Registry, GCS staging bucket, Pub/Sub topic/subscription, Dataflow Flex Template (`Dockerfile.flex` + `metadata.json`), and Cloud Run Command Center UI strictly in `--region=us-central1` with `--use_public_ips=false` and `DEPLOY_GPU_ENDPOINT=false` by default (zero paid GPU endpoints unless explicitly opted in).
+
+```bash
+# Preview deployment plan without cloud mutations
+DRY_RUN=true PROJECT_ID=your-gcp-project ./deploy.sh
+
+# Live deployment (uses $0 local DiffusionGemma harness unless DEPLOY_GPU_ENDPOINT=true)
+PROJECT_ID=your-gcp-project ./deploy.sh
+```
+
+## Idempotent Cleanup (`cleanup_solution.sh`)
+
+`cleanup_solution.sh` idempotently tears down Dataflow jobs, Cloud Run UI, Pub/Sub resources, Bigtable Hot-Graph, BigQuery Cold Archive, and GCS staging artifacts in `--region=us-central1`.
+
+```bash
+# Dry-run preview
+DRY_RUN=true PROJECT_ID=your-gcp-project ./cleanup_solution.sh
+
+# Live regional teardown (add --cleanup-gpu-endpoint if DEPLOY_GPU_ENDPOINT=true was used)
+PROJECT_ID=your-gcp-project ./cleanup_solution.sh
+```
+
