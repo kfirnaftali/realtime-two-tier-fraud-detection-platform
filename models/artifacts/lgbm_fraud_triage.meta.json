@@ -1,0 +1,43 @@
+{
+  "feature_names": [
+    "amount_usd",
+    "log_amount_usd",
+    "is_micro_auth",
+    "is_digital_gift_card",
+    "category_code",
+    "card_bin_network",
+    "cvv_match",
+    "account_age_days",
+    "is_vip",
+    "is_first_time_device",
+    "device_seen_count",
+    "txns_count_5m",
+    "distinct_users_5m",
+    "distinct_bins_5m",
+    "prior_cvv_failures_5m",
+    "cvv_failure_rate_5m",
+    "geo_hops_count_5m",
+    "amount_to_tenure_ratio",
+    "vpn_or_datacenter_asn",
+    "is_mobile_ip"
+  ],
+  "num_features": 20,
+  "n_samples": 50000,
+  "seed": 42,
+  "best_iteration": 74,
+  "num_trees": 74,
+  "val_binary_logloss": 0.251404,
+  "val_roc_auc": 0.936828,
+  "artifact_bytes": 118853,
+  "artifact_mb": 0.1133,
+  "cohort_mean_predictions": {
+    "A_ROUTINE_RETURNING_CLEAN": 0.0154,
+    "B_OBVIOUS_RETURNING_BOT": 0.9733,
+    "C_MULTI_USER_PROXY_ATO": 0.5027,
+    "D_FIRST_TIMER_DATACENTER_VPN": 0.3582,
+    "E_CLEAN_FIRST_TIMER_MOBILE_RESIDENTIAL": 0.1882,
+    "F_SINGLE_CARD_RAPID_BURST": 0.7596,
+    "G_BIN_ENUMERATION_RING": 0.8755,
+    "H_RETURNING_HIGH_VALUE_GIFT_CARD": 0.1492
+  }
+}

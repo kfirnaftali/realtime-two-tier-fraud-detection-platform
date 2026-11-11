@@ -1,0 +1,30 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "realtime-fraud-detection-platform"
+version = "0.1.0"
+description = "Real-Time Behavioral Fraud Detection Platform (Cloud Dataflow + LightGBM + DiffusionGemma)"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "apache-beam==2.77.0",
+    "lightgbm==4.7.0",
+    "fastapi==0.162.0",
+    "uvicorn==0.54.0",
+    "pydantic==2.14.2",
+    "numpy==2.4.6",
+    "scikit-learn==1.9.1",
+    "pytest==9.2.0",
+    "httpx==0.28.1",
+]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["fraud_platform*", "models*", "backend*", "monitoring_app*"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
+addopts = "-ra"
