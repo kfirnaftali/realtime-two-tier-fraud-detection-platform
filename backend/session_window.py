@@ -120,26 +120,32 @@ def record_from_raw_event(
     )
 
 
-def compute_window_permutations(
-    entries: Sequence[WindowEventRecord],
-    anchor_ts_ms: int,
-    window_ms: int = WINDOW_DURATION_MS,
-) -> tuple[list[WindowEventRecord], WindowPermutations]:
-    """Evict events older than window_ms (> 300,000 ms) and compute composite permutations.
-
-    Eviction rule: events with timestamp_epoch_ms >= anchor_ts_ms - window_ms remain
-    in-window (inclusive 5-minute boundary); events strictly older (> 300,000 ms) are evicted.
-    """
-    cutoff_ms = int(anchor_ts_ms) - int(window_ms)
-    kept = sorted(
-        (e for e in entries if e.timestamp_epoch_ms >= cutoff_ms),
-        key=lambda e: (e.timestamp_epoch_ms, e.seq_order),
-    )
-
-    if not kept:
-        return [], WindowPermutations()
-
+def _build_permutations_from_sorted(
+    kept: Sequence[WindowEventRecord],
+) -> WindowPermutations:
     txns_count_5m = len(kept)
+    if txns_count_5m == 0:
+        return WindowPermutations.model_construct(
+            txns_count_5m=1,
+            device_id_user_id_distinct_count=1,
+            card_bin_device_id_distinct_count=1,
+            prior_cvv_failures_5m=0,
+            cvv_failure_rate_5m=0.0,
+            geo_asn_device_id_hops=[],
+            session_event_sequence="",
+        )
+    if txns_count_5m == 1:
+        rec = kept[0]
+        return WindowPermutations.model_construct(
+            txns_count_5m=1,
+            device_id_user_id_distinct_count=1,
+            card_bin_device_id_distinct_count=1,
+            prior_cvv_failures_5m=0,
+            cvv_failure_rate_5m=0.0,
+            geo_asn_device_id_hops=[rec.geo_hop_label],
+            session_event_sequence=format_sequence_token(rec, None),
+        )
+
     distinct_users: set[str] = set()
     distinct_bins: set[str] = set()
     geo_hops: list[str] = []
@@ -161,7 +167,7 @@ def compute_window_permutations(
         prev_ts_ms = rec.timestamp_epoch_ms
 
     cvv_failure_rate = min(1.0, round(prior_cvv_failures / max(1, txns_count_5m), 6))
-    perms = WindowPermutations(
+    return WindowPermutations.model_construct(
         txns_count_5m=txns_count_5m,
         device_id_user_id_distinct_count=max(1, len(distinct_users)),
         card_bin_device_id_distinct_count=max(1, len(distinct_bins)),
@@ -170,7 +176,28 @@ def compute_window_permutations(
         geo_asn_device_id_hops=geo_hops,
         session_event_sequence=" -> ".join(tokens),
     )
-    return kept, perms
+
+
+def compute_window_permutations(
+    entries: Sequence[WindowEventRecord],
+    anchor_ts_ms: int,
+    window_ms: int = WINDOW_DURATION_MS,
+) -> tuple[list[WindowEventRecord], WindowPermutations]:
+    """Evict events older than window_ms (> 300,000 ms) and compute composite permutations.
+
+    Eviction rule: events with timestamp_epoch_ms >= anchor_ts_ms - window_ms remain
+    in-window (inclusive 5-minute boundary); events strictly older (> 300,000 ms) are evicted.
+    """
+    cutoff_ms = int(anchor_ts_ms) - int(window_ms)
+    kept = sorted(
+        (e for e in entries if e.timestamp_epoch_ms >= cutoff_ms),
+        key=lambda e: (e.timestamp_epoch_ms, e.seq_order),
+    )
+
+    if not kept:
+        return [], _build_permutations_from_sorted(())
+
+    return kept, _build_permutations_from_sorted(kept)
 
 
 @dataclass
@@ -214,17 +241,28 @@ class SessionWindowAggregator:
 
             state.seen_count += 1
             state.seq_counter += 1
-            state.max_ts_ms = max(state.max_ts_ms, int(event.timestamp_epoch_ms))
+            ev_ts = int(event.timestamp_epoch_ms)
+            is_monotonic = (not state.events) or (ev_ts >= state.events[-1].timestamp_epoch_ms)
+            if ev_ts > state.max_ts_ms:
+                state.max_ts_ms = ev_ts
 
             record = record_from_raw_event(event, seq_order=state.seq_counter)
             state.events.append(record)
 
-            kept, perms = compute_window_permutations(
-                list(state.events),
-                anchor_ts_ms=state.max_ts_ms,
-                window_ms=self.window_ms,
-            )
-            state.events = deque(kept)
+            if is_monotonic:
+                cutoff_ms = state.max_ts_ms - self.window_ms
+                events_dq = state.events
+                while events_dq and events_dq[0].timestamp_epoch_ms < cutoff_ms:
+                    events_dq.popleft()
+                perms = _build_permutations_from_sorted(events_dq)
+            else:
+                kept, perms = compute_window_permutations(
+                    list(state.events),
+                    anchor_ts_ms=state.max_ts_ms,
+                    window_ms=self.window_ms,
+                )
+                state.events = deque(kept)
+
             state.last_permutations = perms
             seen_count = state.seen_count
 

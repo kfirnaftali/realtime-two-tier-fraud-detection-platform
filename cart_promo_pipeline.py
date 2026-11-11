@@ -337,6 +337,49 @@ class StatefulSessionWindowDoFn(beam.DoFn):
         window_state.clear()
 
 
+class BatchSortedSessionWindowDoFn(beam.DoFn):
+    """Deterministic per-device chronological 5-minute window DoFn for bounded batch mode."""
+
+    def __init__(self, window_ms: int = WINDOW_DURATION_MS) -> None:
+        self.window_ms = int(window_ms)
+
+    def process(
+        self,
+        element: tuple[str, Iterable[dict[str, Any]]],
+    ) -> Iterable[tuple[str, dict[str, Any]]]:
+        device_id, raw_events = element
+        sorted_events = sorted(
+            raw_events,
+            key=lambda ev: (int(ev.get("timestamp_epoch_ms", 0)), str(ev.get("event_id", ""))),
+        )
+        seen_count = 0
+        seq_order = 0
+        anchor_ts_ms = 0
+        records: list[WindowEventRecord] = []
+
+        for event_dict in sorted_events:
+            t0 = time.perf_counter_ns()
+            raw = RawBehaviorEvent.model_validate(event_dict)
+            seen_count += 1
+            seq_order += 1
+            anchor_ts_ms = max(anchor_ts_ms, int(raw.timestamp_epoch_ms))
+            records.append(record_from_raw_event(raw, seq_order=seq_order))
+            records, perms = compute_window_permutations(
+                records,
+                anchor_ts_ms=anchor_ts_ms,
+                window_ms=self.window_ms,
+            )
+            window_read_ms = max((time.perf_counter_ns() - t0) / 1_000_000.0, 1e-6)
+            enriched = {
+                "event": event_dict,
+                "device_seen_count": seen_count,
+                "is_first_time_device": seen_count == 1,
+                "permutations": perms.model_dump(by_alias=True),
+                "window_read_ms": window_read_ms,
+            }
+            yield (device_id, enriched)
+
+
 class QuarantinePreCheckDoFn(beam.DoFn):
     """Stage 0 inline HOT_GRAPH_QUARANTINE lookup before LightGBM scoring."""
 
@@ -928,22 +971,28 @@ def _build_fraud_pipeline(
         >> beam.Map(lambda kv: kv).with_output_types(tuple[str, dict[str, Any]])
     )
 
-    windowed = (
-        keyed_events
-        | "Stateful5mSessionWindow"
-        >> beam.ParDo(StatefulSessionWindowDoFn()).with_output_types(
-            tuple[str, dict[str, Any]]
-        )
-    )
-
     trigger_freq = max(1, int(getattr(args, "streaming_trigger_frequency", 60)))
     if is_streaming:
+        windowed = (
+            keyed_events
+            | "Stateful5mSessionWindow"
+            >> beam.ParDo(StatefulSessionWindowDoFn()).with_output_types(
+                tuple[str, dict[str, Any]]
+            )
+        )
         downstream_input = (
             windowed
             | "WindowForStreaming" >> beam.WindowInto(beam.window.FixedWindows(trigger_freq))
         )
     else:
-        downstream_input = windowed
+        downstream_input = (
+            keyed_events
+            | "GroupByDeviceForBatchWindow" >> beam.GroupByKey()
+            | "BatchSorted5mSessionWindow"
+            >> beam.ParDo(BatchSortedSessionWindowDoFn()).with_output_types(
+                tuple[str, dict[str, Any]]
+            )
+        )
 
     quarantine_checked = (
         downstream_input

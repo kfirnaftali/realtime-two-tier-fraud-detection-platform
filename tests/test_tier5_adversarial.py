@@ -51,10 +51,12 @@ from fraud_platform.schemas import (
     DecisionSlots,
     DeviceFingerprint,
     EventType,
+    FinOpsSummary,
     FingerprintConsistency,
     GroundTruthLabel,
     InlineAction,
     IpType,
+    KpiMetric,
     LGBMTriage,
     LatencyBreakdownMs,
     NetworkPipe,
@@ -98,6 +100,7 @@ def _ev(
     device_id: str = "dev_t5",
     event_type: EventType = EventType.CHECKOUT,
     user_id: str = "u_t5",
+    account_age_days: int = 400,
     amount_usd: float = 80.0,
     category: str = "RETAIL",
     card_bin: str = "414720",
@@ -123,7 +126,7 @@ def _ev(
         timestamp_epoch_ms=ts_ms,
         device_id=device_id,
         event_type=event_type,
-        user_context=UserContext(user_id=user_id, account_age_days=400, is_vip=False),
+        user_context=UserContext(user_id=user_id, account_age_days=account_age_days, is_vip=False),
         transaction=TransactionContext(
             amount_usd=amount_usd,
             category=category,
@@ -698,6 +701,140 @@ def test_adv_bug8_policy_clear_reset_version_desyncs_peer_engine(tmp_path: Path)
     e2.maybe_refresh(force=True)
     assert e2.list_policies() == []
     assert e2.version == 0
+
+
+def test_adv_bug6b_quarantine_and_watch_return_deep_copies() -> None:
+    qs = HotGraphQuarantineStore()
+    q_ret = qs.quarantine("dev_mut_q", reason="bot", linked_user_ids=["u_link_1"])
+    q_ret.status = StorageRouting.COLD_DISPUTE_ARCHIVE
+    q_ret.linked_entities.append("attacker_tamper")
+    stored_q = qs.is_quarantined("dev_mut_q")
+    assert stored_q is not None
+    assert stored_q.status == StorageRouting.HOT_GRAPH_QUARANTINE
+    assert "attacker_tamper" not in stored_q.linked_entities
+
+    w_ret = qs.watch("dev_mut_w", reason="watch", linked_entities=["ent_w"])
+    w_ret.status = StorageRouting.HOT_GRAPH_QUARANTINE
+    w_ret.linked_entities.append("attacker_tamper_w")
+    assert qs.is_quarantined("dev_mut_w") is None
+    stored_w = qs.is_watched("dev_mut_w")
+    assert stored_w is not None
+    assert stored_w.status == StorageRouting.HOT_GRAPH_WATCH
+    assert "attacker_tamper_w" not in stored_w.linked_entities
+
+
+def test_adv_bug2b_policy_engine_modifier_before_action_and_trailing_period() -> None:
+    pe = ZeroDayPolicyEngine()
+    p1 = pe.add_policy("Quarantine and block DIGITAL_GIFT_CARD over $100")
+    p2 = pe.add_policy("Mark as critical and block DIGITAL_GIFT_CARD over $100")
+    p3 = pe.add_policy("Block DIGITAL_GIFT_CARD over $100 and quarantine.")
+    p4 = pe.add_policy("Block when isp_name contains quarantine")
+    p5 = pe.add_policy("Block when isp_name contains quarantine.")
+
+    assert p1.action == InlineAction.BLOCK_AND_LOCK and p1.severity == RiskSeverityTier.CRITICAL
+    assert p2.action == InlineAction.BLOCK_AND_LOCK and p2.severity == RiskSeverityTier.CRITICAL
+    assert p3.action == InlineAction.BLOCK_AND_LOCK and p3.severity == RiskSeverityTier.CRITICAL
+
+    gift_pl = _payload(category="DIGITAL_GIFT_CARD", amount_usd=150.0)
+    res = pe.evaluate(gift_pl)
+    assert res is not None
+    assert {p.policy_id for p in res.matched_policies} >= {p1.policy_id, p2.policy_id, p3.policy_id}
+
+    pe.clear_policies()
+    pe.add_policy("Block when isp_name contains quarantine")
+    pe.add_policy("Block when isp_name contains quarantine.")
+    assert pe.evaluate(_payload(isp_name="quarantine-isp")) is not None
+    assert pe.evaluate(_payload(isp_name="Comcast")) is None
+
+
+def test_adv_bug7b_remaining_schema_models_reject_inf_and_nan() -> None:
+    for field_name in (
+        "window_read_ms",
+        "quarantine_lookup_ms",
+        "lgbm_cpu_ms",
+        "psc_hop_ms",
+        "diffusion_unmask_ms",
+        "total_ms",
+    ):
+        for bad_val in (float("inf"), float("-inf"), float("nan")):
+            with pytest.raises(ValidationError):
+                LatencyBreakdownMs(**{field_name: bad_val})
+
+    for bad_val in (float("inf"), float("-inf"), float("nan")):
+        with pytest.raises(ValidationError):
+            ZeroDayPolicy(
+                policy_id="pol_inf",
+                rule_text="Block DIGITAL_GIFT_CARD over $100",
+                created_at_epoch_ms=1,
+                updated_at_epoch_ms=1,
+                propagation_ttl_ms=bad_val,
+            )
+        with pytest.raises(ValidationError):
+            KpiMetric(
+                kpi_id=1,
+                key="cpu_fast_path_latency_ms",
+                name="CPU Latency",
+                pillar="Latency",
+                target_description="p99 <= 2.5ms",
+                value=bad_val,
+            )
+        with pytest.raises(ValidationError):
+            KpiMetric(
+                kpi_id=1,
+                key="cpu_fast_path_latency_ms",
+                name="CPU Latency",
+                pillar="Latency",
+                target_description="p99 <= 2.5ms",
+                secondary_value=bad_val,
+            )
+        for fin_field in (
+            "gpu_cost_saved_usd",
+            "gpu_saved_pct",
+            "vip_revenue_rescued_usd",
+            "fraud_blocked_usd",
+            "cold_routed_pct",
+        ):
+            with pytest.raises(ValidationError):
+                FinOpsSummary(**{fin_field: bad_val})
+
+
+def test_adv_beam_bounded_batch_out_of_order_bot_chronological_sort(tmp_path: Path) -> None:
+    t0 = 1_762_848_000_000
+    bot_events = [
+        _ev(
+            event_id=f"beam_bot_{idx}",
+            ts_ms=t0 + 10_000 + idx * 1000,
+            device_id="dev_beam_bot_ooo",
+            event_type=EventType.CVV_FAIL if idx < 7 else EventType.CHECKOUT,
+            user_id=f"u_bot_{idx % 3}",
+            account_age_days=2,
+            amount_usd=210.0,
+            category="DIGITAL_GIFT_CARD",
+            card_bin=f"{4 + (idx % 3)}14720",
+            cvv_match=False,
+            ip_type=IpType.DATACENTER_ASN,
+            isp_name="DigitalOcean",
+            vpn_or_datacenter_asn=True,
+            city=f"City{idx % 3}",
+        )
+        for idx in range(8)
+    ]
+    # Write reversed order (beam_bot_7 first, beam_bot_0 last) in input JSONL
+    inp = tmp_path / "reversed_bot.jsonl"
+    inp.write_text("\n".join(ev.model_dump_json() for ev in reversed(bot_events)) + "\n", encoding="utf-8")
+    out = tmp_path / "out_reversed_bot"
+    summary = cpp.run_pipeline(
+        ["--runner=DirectRunner", f"--input_file={inp}", f"--output_dir={out}"]
+    )
+    assert summary["decisions_count"] == 8
+    rows = {
+        r["event_id"]: ScoredDecisionEvent.model_validate(r)
+        for r in (json.loads(ln) for ln in (out / "decisions.jsonl").read_text(encoding="utf-8").splitlines() if ln.strip())
+    }
+    assert rows["beam_bot_7"].canonical_payload.device_seen_count == 8
+    assert rows["beam_bot_7"].path_taken == PipelinePath.LGBM_CPU_BOT
+    assert rows["beam_bot_7"].cpu_offloaded is True
+    assert rows["beam_bot_7"].decision_slots.q1 == InlineAction.BLOCK_AND_LOCK
 
 
 # ===========================================================================

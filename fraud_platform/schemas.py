@@ -219,7 +219,7 @@ class WindowPermutations(BaseModel):
         serialization_alias="card_bin#device_id_distinct_count",
     )
     prior_cvv_failures_5m: int = Field(default=0, ge=0)
-    cvv_failure_rate_5m: float = Field(default=0.0, ge=0.0, le=1.0)
+    cvv_failure_rate_5m: float = Field(default=0.0, ge=0.0, le=1.0, allow_inf_nan=False)
     geo_asn_device_id_hops: list[str] = Field(
         default_factory=list,
         validation_alias=AliasChoices(
@@ -242,7 +242,7 @@ class LGBMTriage(BaseModel):
 
     model_config = ConfigDict(populate_by_name=True, extra="ignore")
 
-    p_fraud_score: float = Field(ge=0.0, le=1.0)
+    p_fraud_score: float = Field(ge=0.0, le=1.0, allow_inf_nan=False)
     routing_reason: str = Field(min_length=1)
 
 
@@ -332,12 +332,12 @@ class LatencyBreakdownMs(BaseModel):
 
     model_config = ConfigDict(populate_by_name=True, extra="ignore")
 
-    window_read_ms: float = Field(default=0.0, ge=0.0)
-    quarantine_lookup_ms: float = Field(default=0.0, ge=0.0)
-    lgbm_cpu_ms: float = Field(default=0.0, ge=0.0)
-    psc_hop_ms: float = Field(default=0.0, ge=0.0)
-    diffusion_unmask_ms: float = Field(default=0.0, ge=0.0)
-    total_ms: float = Field(default=0.0, ge=0.0)
+    window_read_ms: float = Field(default=0.0, ge=0.0, allow_inf_nan=False)
+    quarantine_lookup_ms: float = Field(default=0.0, ge=0.0, allow_inf_nan=False)
+    lgbm_cpu_ms: float = Field(default=0.0, ge=0.0, allow_inf_nan=False)
+    psc_hop_ms: float = Field(default=0.0, ge=0.0, allow_inf_nan=False)
+    diffusion_unmask_ms: float = Field(default=0.0, ge=0.0, allow_inf_nan=False)
+    total_ms: float = Field(default=0.0, ge=0.0, allow_inf_nan=False)
 
 
 class ScoredDecisionEvent(BaseModel):
@@ -389,7 +389,7 @@ class ZeroDayPolicy(BaseModel):
     author: str = Field(default="analyst", min_length=1)
     created_at_epoch_ms: int = Field(ge=0)
     updated_at_epoch_ms: int = Field(ge=0)
-    propagation_ttl_ms: float = Field(default=0.0, ge=0.0)
+    propagation_ttl_ms: float = Field(default=0.0, ge=0.0, allow_inf_nan=False)
     active: bool = True
     version: int = Field(default=1, ge=1)
 
@@ -415,8 +415,8 @@ class KpiMetric(BaseModel):
     key: str = Field(min_length=1)
     name: str = Field(min_length=1)
     pillar: str = Field(min_length=1)
-    value: Optional[float] = None
-    secondary_value: Optional[float] = None
+    value: Optional[float] = Field(default=None, allow_inf_nan=False)
+    secondary_value: Optional[float] = Field(default=None, allow_inf_nan=False)
     unit: str = Field(default="%", min_length=1)
     target_description: str = Field(min_length=1)
     passing: Optional[bool] = None
@@ -428,11 +428,11 @@ class FinOpsSummary(BaseModel):
 
     model_config = ConfigDict(populate_by_name=True, extra="ignore")
 
-    gpu_cost_saved_usd: float = Field(default=0.0, ge=0.0)
-    gpu_saved_pct: float = Field(default=0.0, ge=0.0, le=100.0)
-    vip_revenue_rescued_usd: float = Field(default=0.0, ge=0.0)
-    fraud_blocked_usd: float = Field(default=0.0, ge=0.0)
-    cold_routed_pct: float = Field(default=0.0, ge=0.0, le=100.0)
+    gpu_cost_saved_usd: float = Field(default=0.0, ge=0.0, allow_inf_nan=False)
+    gpu_saved_pct: float = Field(default=0.0, ge=0.0, le=100.0, allow_inf_nan=False)
+    vip_revenue_rescued_usd: float = Field(default=0.0, ge=0.0, allow_inf_nan=False)
+    fraud_blocked_usd: float = Field(default=0.0, ge=0.0, allow_inf_nan=False)
+    cold_routed_pct: float = Field(default=0.0, ge=0.0, le=100.0, allow_inf_nan=False)
 
 
 class KpiSnapshot(BaseModel):

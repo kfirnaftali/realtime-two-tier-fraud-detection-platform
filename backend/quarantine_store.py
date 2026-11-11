@@ -271,7 +271,7 @@ class HotGraphQuarantineStore:
                     preserve_quarantine_over_watch=False,
                 )
 
-            return device_entry
+            return device_entry.model_copy(deep=True)
 
     def watch(
         self,
@@ -300,7 +300,7 @@ class HotGraphQuarantineStore:
             explicit_entities = [str(e) for e in linked_entities if e and str(e).strip()]
             all_links = sorted(set(explicit_users) | set(explicit_entities))
 
-            return self._upsert_entry_unlocked(
+            entry = self._upsert_entry_unlocked(
                 entity_key=f"device:{device_id}",
                 entity_id=device_id,
                 entity_type="device",
@@ -314,6 +314,7 @@ class HotGraphQuarantineStore:
                 expires_at_ms=expires_at_ms,
                 preserve_quarantine_over_watch=True,
             )
+            return entry.model_copy(deep=True)
 
     def list_entries(
         self,

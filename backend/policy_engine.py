@@ -442,7 +442,7 @@ _STORAGE_PATTERNS: tuple[tuple[re.Pattern[str], StorageRouting], ...] = (
 )
 
 _LEADING_DIRECTIVE_RE = re.compile(
-    r"^\s*(?:(?:require|send\s+to|route\s+to|trigger|enforce|apply|set)\b\s*)?"
+    r"^\s*(?:(?:(?:,\s*)?(?:and|then)|,)\s+)?(?:(?:require|send\s+to|route\s+to|trigger|enforce|apply|set)\b\s*)?"
     r"(?:block_and_lock|block\s+and\s+lock|hard\s+block|block|deny|reject|lock|"
     r"manual_review|manual\s+review|analyst\s+review|escalate|hold|review|flag|"
     r"step_up_3ds_bio|step[- ]up(?:\s+3ds(?:\s+bio)?)?|3ds|passkey|biometric|challenge|mfa|"
@@ -452,7 +452,7 @@ _LEADING_DIRECTIVE_RE = re.compile(
     re.I,
 )
 _LEADING_MODIFIER_RE = re.compile(
-    r"^\s*(?:(?:and|,)\s+)?(?:(?:send\s+to|route\s+to|put\s+in|add\s+to|mark(?:\s+as)?|flag\s+as|set(?:\s+severity)?(?:\s+to)?|as)\s+)?"
+    r"^\s*(?:(?:(?:,\s*)?(?:and|then)|,)\s+)?(?:(?:send\s+to|route\s+to|put\s+in|add\s+to|mark(?:\s+as)?|flag\s+as|set(?:\s+severity)?(?:\s+to)?|as)\s+)?"
     r"(?:hot_graph_quarantine|quarantine|hot_graph_watch|watch|cold_dispute_archive|cold\s+archive|archive|"
     r"critical|high|medium|low)\b"
     r"(?:\s+(?:all|any|transactions?|orders?|purchases?|checkouts?|events?|attempts?)\b)?"
@@ -467,7 +467,7 @@ _TRAILING_DIRECTIVE_RE = re.compile(
     r"step_up_3ds_bio|step[- ]up(?:\s+3ds(?:\s+bio)?)?|3ds|passkey|biometric|challenge|mfa|"
     r"approve|allow|permit|rescue|whitelist|"
     r"hot_graph_quarantine|quarantine|hot_graph_watch|watch|cold_dispute_archive|cold\s+archive|archive|"
-    r"critical|high|medium|low)\s*$",
+    r"critical|high|medium|low)(?:\s*\.)?\s*$",
     re.I,
 )
 _PRECEDED_BY_OPERATOR_RE = re.compile(
@@ -478,14 +478,14 @@ _PRECEDED_BY_OPERATOR_RE = re.compile(
 
 def _strip_directive_clauses(stripped: str) -> str:
     """Strip leading and trailing NL action/storage/severity directives safely."""
-    cond = _LEADING_MODIFIER_RE.sub("", stripped)
-    cond = _LEADING_DIRECTIVE_RE.sub("", cond)
-    for _ in range(4):
+    cond = stripped
+    for _ in range(6):
         updated = _LEADING_MODIFIER_RE.sub("", cond)
+        updated = _LEADING_DIRECTIVE_RE.sub("", updated)
         if updated == cond:
             break
         cond = updated
-    for _ in range(4):
+    for _ in range(6):
         m = _TRAILING_DIRECTIVE_RE.search(cond)
         if m is None:
             break

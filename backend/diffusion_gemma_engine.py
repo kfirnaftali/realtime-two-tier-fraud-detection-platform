@@ -18,6 +18,7 @@ import numpy as np
 from fraud_platform.schemas import (
     BehavioralBiometrics,
     CanonicalFraudPayload,
+    ColdStartTelemetry,
     DecisionSlots,
     DeviceFingerprint,
     EventType,
@@ -33,11 +34,20 @@ from fraud_platform.schemas import (
     ScoredDecisionEvent,
     StorageRouting,
     TaxonomyCode,
+    TransactionContext,
+    UserContext,
     WindowPermutations,
     ZeroDayPolicy,
 )
 from models.lgbm_trainer import DEFAULT_ARTIFACT_PATH, LGBMTriageScorer
 from models.synthetic_ieee_cis import NUM_FEATURES, extract_features_from_components
+
+
+def _require_finite_nonneg(value: float, name: str) -> float:
+    val = float(value)
+    if not math.isfinite(val) or val < 0.0:
+        raise ValueError(f"{name} must be a finite non-negative float, got {value!r}")
+    return val
 from backend.policy_engine import (
     ACTION_PRIORITY,
     PolicyMatchResult,
@@ -930,6 +940,7 @@ class DiffusionGemmaEngine:
         cold_archive_sink: Optional[Callable[[ScoredDecisionEvent], None]] = None,
         endpoint_url: Optional[str] = None,
         lgbm_model_path: Path | str = DEFAULT_ARTIFACT_PATH,
+        _warmup: bool = True,
     ) -> None:
         self.session_window = session_window or SessionWindowAggregator()
         self.quarantine_store = quarantine_store or HotGraphQuarantineStore()
@@ -949,6 +960,65 @@ class DiffusionGemmaEngine:
             self.diffusion_backend = LocalDeterministicDiffusionBackend()
 
         self._local = threading.local()
+        if _warmup:
+            self._warmup_hot_path()
+
+    def _warmup_hot_path(self) -> None:
+        """Warm up thread-local buffers, LightGBM FastConfig, and score_event() without mutating real state."""
+        _ = self._get_feature_buf()
+        warm_engine = DiffusionGemmaEngine(
+            lgbm_scorer=self.lgbm_scorer,
+            diffusion_backend=LocalDeterministicDiffusionBackend(),
+            _warmup=False,
+        )
+        base_ts = 1_762_848_000_000
+        for idx in range(2):
+            warm_ev = RawBehaviorEvent.model_construct(
+                event_id=f"__warmup_{idx}",
+                timestamp_epoch_ms=base_ts + idx * 1000,
+                device_id="__warmup_dev",
+                event_type=EventType.CHECKOUT,
+                user_context=UserContext.model_construct(
+                    user_id="__warmup_user",
+                    account_age_days=365,
+                    is_vip=False,
+                ),
+                transaction=TransactionContext.model_construct(
+                    amount_usd=55.0,
+                    category="RETAIL",
+                    card_bin="414720",
+                    cvv_match=True,
+                ),
+                cold_start_telemetry=ColdStartTelemetry.model_construct(
+                    device_fingerprint=DeviceFingerprint.model_construct(
+                        claimed_os_browser="macOS 15 / Safari 18",
+                        webgl_gpu_renderer="Apple GPU",
+                        screen_resolution="1920x1080",
+                        system_lang="en-US",
+                        timezone="UTC",
+                        fingerprint_consistency=FingerprintConsistency.CONSISTENT,
+                    ),
+                    network_pipe=NetworkPipe.model_construct(
+                        ip_type=IpType.RESIDENTIAL_ISP,
+                        isp_name="Comcast Residential",
+                        asn="AS7922",
+                        vpn_or_datacenter_asn=False,
+                        tcp_rtt_contradiction=False,
+                        city="Chicago",
+                    ),
+                    behavioral_biometrics=BehavioralBiometrics.model_construct(
+                        form_fill_duration_ms=6000,
+                        mouse_movement_entropy=0.75,
+                        scroll_count=4,
+                        typing_cadence_wpm=50.0,
+                        cc_field_input_method="TYPED_NATURAL",
+                        paste_detected_on_cc=False,
+                        active_call_detected=False,
+                    ),
+                ),
+                ground_truth_label=None,
+            )
+            warm_engine.score_event(warm_ev)
 
     def _get_feature_buf(self) -> np.ndarray:
         buf = getattr(self._local, "feature_buf", None)
@@ -1075,7 +1145,7 @@ class DiffusionGemmaEngine:
         payload.in_worker_lgbm_triage.routing_reason = routing_reason
 
         if path_taken == PipelinePath.LGBM_CPU_CLEAN:
-            decision_slots = DecisionSlots(
+            decision_slots = DecisionSlots.model_construct(
                 q0=RiskSeverityTier.LOW,
                 q1=InlineAction.APPROVE,
                 q2=TaxonomyCode.CLEAN_RETURNING,
@@ -1095,7 +1165,7 @@ class DiffusionGemmaEngine:
                 if (perm.prior_cvv_failures_5m >= 2 and perm.card_bin_device_id_distinct_count >= 2)
                 else TaxonomyCode.ATO_PROXY_KILL_CHAIN
             )
-            decision_slots = DecisionSlots(
+            decision_slots = DecisionSlots.model_construct(
                 q0=RiskSeverityTier.CRITICAL,
                 q1=InlineAction.BLOCK_AND_LOCK,
                 q2=q2,
@@ -1117,14 +1187,13 @@ class DiffusionGemmaEngine:
             diffusion_unmask_ms = unmask_res.diffusion_unmask_ms
             reasoning = unmask_res.reasoning_summary
 
-        total_ms = (
-            float(window_read_ms)
-            + float(quarantine_lookup_ms)
-            + float(lgbm_cpu_ms)
-            + float(psc_hop_ms)
-            + float(diffusion_unmask_ms)
-        )
-        scored = ScoredDecisionEvent(
+        w_ms = _require_finite_nonneg(window_read_ms, "window_read_ms")
+        q_ms = _require_finite_nonneg(quarantine_lookup_ms, "quarantine_lookup_ms")
+        l_ms = _require_finite_nonneg(lgbm_cpu_ms, "lgbm_cpu_ms")
+        p_ms = _require_finite_nonneg(psc_hop_ms, "psc_hop_ms")
+        d_ms = _require_finite_nonneg(diffusion_unmask_ms, "diffusion_unmask_ms")
+        total_ms = _require_finite_nonneg(w_ms + q_ms + l_ms + p_ms + d_ms, "total_ms")
+        scored = ScoredDecisionEvent.model_construct(
             event_id=payload.event_id,
             timestamp_epoch_ms=payload.timestamp_epoch_ms,
             device_id=payload.device_id,
@@ -1132,12 +1201,12 @@ class DiffusionGemmaEngine:
             cpu_offloaded=cpu_offloaded,
             quarantine_hit=False,
             decision_slots=decision_slots,
-            latency_breakdown_ms=LatencyBreakdownMs(
-                window_read_ms=float(window_read_ms),
-                quarantine_lookup_ms=float(quarantine_lookup_ms),
-                lgbm_cpu_ms=float(lgbm_cpu_ms),
-                psc_hop_ms=float(psc_hop_ms),
-                diffusion_unmask_ms=float(diffusion_unmask_ms),
+            latency_breakdown_ms=LatencyBreakdownMs.model_construct(
+                window_read_ms=w_ms,
+                quarantine_lookup_ms=q_ms,
+                lgbm_cpu_ms=l_ms,
+                psc_hop_ms=p_ms,
+                diffusion_unmask_ms=d_ms,
                 total_ms=total_ms,
             ),
             policy_version_applied=policy_version_applied,
@@ -1163,7 +1232,7 @@ class DiffusionGemmaEngine:
             is_first_time_device = device_seen_count == 1
             window_read_ms = max((time.perf_counter_ns() - tw0) / 1_000_000.0, 1e-6)
 
-            payload = CanonicalFraudPayload(
+            payload = CanonicalFraudPayload.model_construct(
                 event_id=event.event_id,
                 timestamp_epoch_ms=event.timestamp_epoch_ms,
                 device_id=event.device_id,
@@ -1173,27 +1242,27 @@ class DiffusionGemmaEngine:
                 transaction=event.transaction,
                 dataflow_5m_window_permutations=perms,
                 cold_start_telemetry=event.cold_start_telemetry,
-                in_worker_lgbm_triage=LGBMTriage(
+                in_worker_lgbm_triage=LGBMTriage.model_construct(
                     p_fraud_score=1.0,
                     routing_reason="CPU_HOT_GRAPH_QUARANTINE",
                 ),
             )
             q2 = getattr(quarantine_entry, "taxonomy", None) or TaxonomyCode.ATO_PROXY_KILL_CHAIN
-            total_ms = quarantine_lookup_ms + window_read_ms
-            return ScoredDecisionEvent(
+            total_ms = _require_finite_nonneg(quarantine_lookup_ms + window_read_ms, "total_ms")
+            return ScoredDecisionEvent.model_construct(
                 event_id=event.event_id,
                 timestamp_epoch_ms=event.timestamp_epoch_ms,
                 device_id=event.device_id,
                 path_taken=PipelinePath.QUARANTINE_CPU_BLOCK,
                 cpu_offloaded=True,
                 quarantine_hit=True,
-                decision_slots=DecisionSlots(
+                decision_slots=DecisionSlots.model_construct(
                     q0=RiskSeverityTier.CRITICAL,
                     q1=InlineAction.BLOCK_AND_LOCK,
                     q2=q2,
                     q3=StorageRouting.HOT_GRAPH_QUARANTINE,
                 ),
-                latency_breakdown_ms=LatencyBreakdownMs(
+                latency_breakdown_ms=LatencyBreakdownMs.model_construct(
                     window_read_ms=window_read_ms,
                     quarantine_lookup_ms=quarantine_lookup_ms,
                     lgbm_cpu_ms=0.0,
@@ -1228,7 +1297,11 @@ class DiffusionGemmaEngine:
         p_fraud = self.lgbm_scorer.predict_proba_vector(buf)
         lgbm_cpu_ms = max((time.perf_counter_ns() - tl0) / 1_000_000.0, 1e-6)
 
-        payload = CanonicalFraudPayload(
+        if not math.isfinite(p_fraud):
+            raise ValueError(f"Non-finite p_fraud_score: {p_fraud!r}")
+        p_fraud = min(1.0, max(0.0, float(p_fraud)))
+
+        payload = CanonicalFraudPayload.model_construct(
             event_id=event.event_id,
             timestamp_epoch_ms=event.timestamp_epoch_ms,
             device_id=event.device_id,
@@ -1238,7 +1311,7 @@ class DiffusionGemmaEngine:
             transaction=event.transaction,
             dataflow_5m_window_permutations=perms,
             cold_start_telemetry=event.cold_start_telemetry,
-            in_worker_lgbm_triage=LGBMTriage(
+            in_worker_lgbm_triage=LGBMTriage.model_construct(
                 p_fraud_score=p_fraud,
                 routing_reason="PENDING_TRIAGE",
             ),
@@ -1253,6 +1326,7 @@ class DiffusionGemmaEngine:
         # Pre-checkout session telemetry events (LOGIN_FAIL/LOGIN_OK/EMAIL_CHANGE/CVV_FAIL)
         # monitor the session via HOT_GRAPH_WATCH instead of preemptively hard-blocking
         # before the CHECKOUT kill-chain arrives (unless a Zero-Day policy matched).
-        scored = apply_pre_checkout_watch_guard(scored, event.event_type)
+        if event.event_type != EventType.CHECKOUT:
+            scored = apply_pre_checkout_watch_guard(scored, event.event_type)
         self._apply_q3_sink(scored)
         return scored

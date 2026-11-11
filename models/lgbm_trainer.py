@@ -9,11 +9,20 @@ import os
 # single-row thread-pool spin jitter (KPI #1: p99 <= 2.5 ms).
 os.environ.setdefault("OMP_NUM_THREADS", "1")
 
+import ctypes
 import threading
+import weakref
 from pathlib import Path
 from typing import Any, Mapping, Optional
 
 import lightgbm as lgb
+from lightgbm.basic import (
+    _C_API_DTYPE_FLOAT32,
+    _C_API_PREDICT_NORMAL,
+    _LIB,
+    _c_str,
+    _safe_call,
+)
 import numpy as np
 from sklearn.metrics import log_loss, roc_auc_score
 from sklearn.model_selection import train_test_split
@@ -128,6 +137,20 @@ def train_lgbm_model(
     return metadata
 
 
+def _free_fast_configs(configs: list[ctypes.c_void_p]) -> None:
+    if _LIB is None:
+        return
+    free_fn = getattr(_LIB, "LGBM_FastConfigFree", None)
+    if free_fn is None:
+        return
+    for cfg in configs:
+        try:
+            if cfg:
+                free_fn(cfg)
+        except Exception:
+            pass
+
+
 class LGBMTriageScorer:
     """Thread-safe, zero-copy single-row CPU scorer for LightGBM triage."""
 
@@ -163,15 +186,28 @@ class LGBMTriageScorer:
                 )
             self._booster = lgb.Booster(model_file=str(local_path))
         self._local = threading.local()
+        self._fast_cfgs_lock = threading.Lock()
+        self._fast_cfgs: list[ctypes.c_void_p] = []
+        self._fast_cfg_finalizer = weakref.finalize(
+            self, _free_fast_configs, self._fast_cfgs
+        )
+        self._num_iteration = (
+            int(self._booster.best_iteration)
+            if getattr(self._booster, "best_iteration", 0) > 0
+            else -1
+        )
+        self._num_features = int(self._booster.num_feature())
+        self._fast_api_available = (
+            hasattr(self._booster, "_handle")
+            and self._booster._handle is not None
+            and hasattr(_LIB, "LGBM_BoosterPredictForMatSingleRowFastInit")
+            and hasattr(_LIB, "LGBM_BoosterPredictForMatSingleRowFast")
+        )
 
         if warmup_calls > 0:
             dummy = np.zeros((1, NUM_FEATURES), dtype=np.float32, order="C")
             for _ in range(warmup_calls):
-                self._booster.predict(
-                    dummy,
-                    num_threads=1,
-                    predict_disable_shape_check=True,
-                )
+                self.predict_proba_vector(dummy)
 
     def _get_buffer(self) -> np.ndarray:
         buf = getattr(self._local, "buf", None)
@@ -179,6 +215,34 @@ class LGBMTriageScorer:
             buf = np.empty((1, NUM_FEATURES), dtype=np.float32, order="C")
             self._local.buf = buf
         return buf
+
+    def _get_fast_state(
+        self,
+    ) -> Optional[tuple[ctypes.c_void_p, ctypes.c_int64, Any]]:
+        if not self._fast_api_available:
+            return None
+        st = getattr(self._local, "fast_state", None)
+        if st is None:
+            cfg = ctypes.c_void_p()
+            _safe_call(
+                _LIB.LGBM_BoosterPredictForMatSingleRowFastInit(
+                    self._booster._handle,
+                    ctypes.c_int(_C_API_PREDICT_NORMAL),
+                    ctypes.c_int(0),
+                    ctypes.c_int(self._num_iteration),
+                    ctypes.c_int(_C_API_DTYPE_FLOAT32),
+                    ctypes.c_int(self._num_features),
+                    _c_str("num_threads=1 predict_disable_shape_check=true"),
+                    ctypes.byref(cfg),
+                )
+            )
+            out_len = ctypes.c_int64()
+            out_buf = (ctypes.c_double * 1)()
+            with self._fast_cfgs_lock:
+                self._fast_cfgs.append(cfg)
+            st = (cfg, out_len, out_buf)
+            self._local.fast_state = st
+        return st
 
     def predict_proba_vector(self, vec_2d: np.ndarray) -> float:
         """Score a pre-built (1, 20) float32 C-contiguous ndarray."""
@@ -188,6 +252,21 @@ class LGBMTriageScorer:
             )
         if vec_2d.dtype != np.float32 or not vec_2d.flags["C_CONTIGUOUS"]:
             vec_2d = np.ascontiguousarray(vec_2d, dtype=np.float32)
+
+        fast_state = self._get_fast_state()
+        if fast_state is not None:
+            cfg, out_len, out_buf = fast_state
+            _safe_call(
+                _LIB.LGBM_BoosterPredictForMatSingleRowFast(
+                    cfg,
+                    vec_2d.ctypes.data_as(ctypes.c_void_p),
+                    ctypes.byref(out_len),
+                    out_buf,
+                )
+            )
+            val = float(out_buf[0])
+            return 0.0 if val <= 0.0 else (1.0 if val >= 1.0 else val)
+
         pred = self._booster.predict(
             vec_2d,
             num_threads=1,
