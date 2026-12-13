@@ -392,9 +392,12 @@ if [[ "${BUILD_MODE}" == "cloudbuild" ]]; then
   trap 'rm -f "${CB_TMP}"' EXIT
   cat > "${CB_TMP}" <<YAML
 steps:
-- name: 'gcr.io/cloud-builders/docker'
-  args: ['build', '-f', 'Dockerfile.flex', '-t', '${FLEX_IMAGE_URI}', '.']
-images: ['${FLEX_IMAGE_URI}']
+- name: 'gcr.io/kaniko-project/executor:latest'
+  args:
+  - '--dockerfile=Dockerfile.flex'
+  - '--context=dir://.'
+  - '--destination=${FLEX_IMAGE_URI}'
+  - '--cache=true'
 YAML
   run_cmd "${GCLOUD_BIN}" builds submit "${SCRIPT_DIR}" \
     --project="${PROJECT_ID}" \

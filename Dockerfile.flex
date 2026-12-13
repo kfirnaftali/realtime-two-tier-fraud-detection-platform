@@ -1,7 +1,6 @@
 # Dataflow Flex Template & Runner v2 Worker Image
 # Base: Python 3.12 + Apache Beam 2.77.0 + /opt/google/dataflow/python_template_launcher
-# Note: If Cloud Build hits OCI zstd layer unpack errors on older Docker daemons,
-# pin tag :20260901-RC00 instead of :latest.
+# Base: Python 3.12 + Apache Beam + /opt/google/dataflow/python_template_launcher
 FROM gcr.io/dataflow-templates-base/python312-template-launcher-base:latest
 
 # System OpenMP runtime required by lightgbm==4.7.0 (lib_lightgbm.so -> libgomp.so.1).
